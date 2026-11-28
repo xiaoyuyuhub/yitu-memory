@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.auth.AccountMapper">
+    <!-- 认证只读取当前登录名需要的哈希，避免在 SQL 层形成对外账号对象。 -->
+    <select id="findPasswordHash" resultType="string">
+        SELECT password_hash FROM app_user WHERE username = #{username}
+    </select>
+    <!-- 初始化不关心账号内容，只判断是否需要创建记录。 -->
+    <select id="exists" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM app_user)
+    </select>
+    <!-- 并行启动时仅保留先提交的账号，不覆盖先前实例写入的密码。 -->
+    <insert id="insertInitial">
+        INSERT INTO app_user (id, username, password_hash)
+        VALUES (gen_random_uuid(), #{username}, #{passwordHash})
+        ON CONFLICT DO NOTHING
+    </insert>
+    <select id="findId" resultType="java.util.UUID">
+        SELECT id FROM app_user WHERE username = #{username}
+    </select>
+    <update id="changePassword">
+        UPDATE app_user
+        SET password_hash = #{next}, auth_version = auth_version + 1, updated_at = now()
+        WHERE username = #{username} AND password_hash = #{previous}
+    </update>
+</mapper>

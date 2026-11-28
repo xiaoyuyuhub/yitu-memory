@@ -1,0 +1,11 @@
+.DS_Store
+.env
+node_modules/
+dist/
+target/
+test-results/
+playwright-report/
+*.tsbuildinfo
+var/
+
+/output/playwright/

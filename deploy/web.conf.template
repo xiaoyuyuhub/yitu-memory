@@ -1,0 +1,54 @@
+server {
+    listen 8080;
+    server_name _;
+    absolute_redirect off;
+    root /srv/yitu;
+    client_max_body_size ${YITU_MAX_REQUEST_BODY};
+
+    # 前缀校验在启动脚本完成。Redirect 使用相对 Location，代理入口的域名和协议由浏览器保留。
+    location = ${YITU_BASE_PATH} {
+        return 308 ${YITU_BASE_PATH}/$is_args$args;
+    }
+
+    # 保留路径的目录名本身也不回落到 HTML。
+    location = ${YITU_BASE_PATH}/api { return 404; }
+    location = ${YITU_BASE_PATH}/assets { return 404; }
+    location ^~ ${YITU_BASE_PATH}/actuator/ { return 404; }
+
+    # API 优先匹配，后端看到的 path 保持完整。动态服务名允许后端容器更换 IP 后继续使用。
+    location ^~ ${YITU_BASE_PATH}/api/ {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $yitu_backend app:8080;
+        proxy_pass http://$yitu_backend;
+        # 原始备份包经连接流式传入，较大的校验和恢复允许独立耗时。
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-Prefix "";
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto ${YITU_UPSTREAM_SCHEME};
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+
+    # 构建生成的资产与 API 不能走 SPA fallback。
+    location ^~ ${YITU_BASE_PATH}/assets/ {
+        try_files $uri =404;
+        expires 1y;
+    }
+
+    location = ${YITU_BASE_PATH}/index.html {
+        add_header Cache-Control "no-store";
+    }
+
+    # 只有项目内部的页面路径回落到同前缀入口。
+    location ${YITU_BASE_PATH}/ {
+        try_files $uri ${YITU_BASE_PATH}/index.html;
+    }
+
+    location / {
+        return 404;
+    }
+}

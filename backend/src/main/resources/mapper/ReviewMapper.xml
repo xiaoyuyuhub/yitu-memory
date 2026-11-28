@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.review.ReviewMapper">
+    <sql id="sessionColumns">
+        id, mode, requested_limit, status, training_day, zone_id, create_hash, started_at
+    </sql>
+
+    <!-- 评分时间以时区日转换成绝对时间再过滤，使用 owner/time 索引。 -->
+    <select id="usage" resultType="com.yitu.review.ReviewData$Usage">
+        SELECT COUNT(*)::int AS graded, (COUNT(*) FILTER (WHERE first_review))::int AS fresh FROM review_log
+        WHERE owner_id = #{owner} AND source = 'NATIVE' AND reviewed_at &gt;= #{from} AND reviewed_at &lt; #{until}
+    </select>
+    <select id="plan" resultType="com.yitu.review.ReviewData$Plan">
+        SELECT CAST(#{daily} AS int) AS daily_limit, CAST(#{newCap} AS int) AS new_limit,
+            CAST(#{usage.graded} AS int) AS graded, CAST(#{usage.fresh} AS int) AS fresh,
+            GREATEST(#{daily} - #{usage.graded}, 0) AS remaining,
+            GREATEST(#{newCap} - #{usage.fresh}, 0) AS remaining_new,
+            (COUNT(*) FILTER (WHERE s.state != 'NEW' AND s.due_at &lt;= #{now}))::int AS due,
+            (COUNT(*) FILTER (WHERE s.state != 'NEW'))::int AS learned,
+            (COUNT(*) FILTER (WHERE s.state = 'NEW'))::int AS new_cards
+        FROM knowledge_card c JOIN card_schedule s ON s.card_id = c.id
+        WHERE c.owner_id = #{owner} AND NOT c.archived
+    </select>
+    <select id="candidates" resultType="com.yitu.review.ReviewData$Candidate">
+        SELECT c.id, c.version AS card_version, s.version AS schedule_version, s.generation, s.state = 'NEW' AS fresh
+        FROM knowledge_card c JOIN card_schedule s ON s.card_id = c.id
+        WHERE c.owner_id = #{owner} AND NOT c.archived
+        <choose>
+            <when test="mode.name() == 'SINGLE'">AND c.id = #{card}</when>
+            <when test="fresh">AND s.state = 'NEW'</when>
+            <when test="mode.name() == 'MIX'">AND s.state != 'NEW'</when>
+            <otherwise>AND s.state != 'NEW' AND s.due_at &lt;= #{now}</otherwise>
+        </choose>
+        ORDER BY
+        <choose>
+            <when test="mode.name() == 'MIX'">random(), c.id</when>
+            <!-- FSRS R 随完整经过天数 / stability 单调递减。同分时以到期时间排序。 -->
+            <when test="!fresh and mode.name() == 'SMART'">
+                GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (CAST(#{now} AS timestamptz) - s.last_review_at)) / 86400))
+                / NULLIF(s.stability, 0) DESC NULLS LAST, s.due_at, c.id
+            </when>
+            <otherwise>s.due_at, c.id</otherwise>
+        </choose>
+        LIMIT #{limit}
+    </select>
+
+    <select id="session" resultType="com.yitu.review.ReviewData$Session">
+        SELECT <include refid="sessionColumns"/> FROM training_session WHERE owner_id = #{owner} AND id = #{id}
+    </select>
+    <select id="active" resultType="com.yitu.review.ReviewData$Session">
+        SELECT <include refid="sessionColumns"/> FROM training_session WHERE owner_id = #{owner} AND status = 'ACTIVE'
+    </select>
+    <select id="byKey" resultType="com.yitu.review.ReviewData$Session">
+        SELECT <include refid="sessionColumns"/> FROM training_session WHERE owner_id = #{owner} AND create_key = #{key}
+    </select>
+    <insert id="create">
+        INSERT INTO training_session (id, owner_id, create_key, create_hash, mode, requested_limit,
+            status, training_day, zone_id, started_at)
+        VALUES (#{id}, #{owner}, #{key}, #{hash}, #{input.mode}, #{input.limit}, 'ACTIVE', #{day}, #{zone}, #{now})
+    </insert>
+    <insert id="queue">
+        INSERT INTO training_item (id, owner_id, session_id, card_id, ordinal, state, card_version, schedule_version, generation)
+        VALUES <foreach collection="rows" item="row" index="ordinal" separator=",">
+            (gen_random_uuid(), #{owner}, #{session}, #{row.id}, #{ordinal}, 'RECALL',
+                #{row.cardVersion}, #{row.scheduleVersion}, #{row.generation})
+        </foreach>
+    </insert>
+    <select id="current" resultType="com.yitu.review.ReviewData$Item">
+        SELECT i.id, i.card_id, i.ordinal, i.state, i.card_version, i.schedule_version, i.generation,
+            i.hint_used, i.recall_text, i.skip_count, CAST(i.version AS text) AS item_version, c.title, c.question, c.category,
+            c.memory_type, c.answer, c.mnemonic, c.practice_scene, c.visual_asset_id, c.archived,
+            c.version AS latest_card_version, s.version AS latest_schedule_version, COALESCE(p.content, '') AS practice
+        FROM training_item i JOIN knowledge_card c ON c.id = i.card_id
+        JOIN card_schedule s ON s.card_id = c.id LEFT JOIN practice_log p ON p.item_id = i.id
+        WHERE i.owner_id = #{owner} AND i.session_id = #{session} AND i.state IN ('RECALL','REVEALED','DEFERRED')
+        ORDER BY i.ordinal LIMIT 1
+    </select>
+    <select id="progress" resultType="com.yitu.review.ReviewData$Progress">
+        SELECT COUNT(*)::int AS total, (COUNT(*) FILTER (WHERE state = 'GRADED'))::int AS graded,
+            (COUNT(*) FILTER (WHERE state = 'SKIPPED'))::int AS skipped, CAST(#{status} AS text) AS status
+        FROM training_item WHERE owner_id = #{owner} AND session_id = #{session}
+    </select>
+
+    <update id="recall">
+        UPDATE training_item SET recall_text = #{text}, version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{item}
+    </update>
+    <update id="hint">
+        UPDATE training_item SET hint_used = true, version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{item} AND NOT hint_used
+    </update>
+    <update id="reveal">
+        UPDATE training_item SET state = 'REVEALED', revealed_at = COALESCE(revealed_at, #{now}),
+            version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{item} AND state != 'REVEALED'
+    </update>
+    <update id="practice">
+        WITH saved AS (INSERT INTO practice_log (id, owner_id, item_id, card_id, kind, content)
+        VALUES (gen_random_uuid(), #{owner}, #{item.id}, #{item.cardId}, #{kind}, #{text})
+        ON CONFLICT (item_id) DO UPDATE SET content = EXCLUDED.content,
+            version = practice_log.version + 1, updated_at = now()
+            RETURNING item_id
+        )
+        UPDATE training_item SET version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id IN (SELECT item_id FROM saved)
+    </update>
+    <!-- 最大序号包含已结束的题，始终分配从未占用的新序号。 -->
+    <update id="skip">
+        UPDATE training_item SET skip_count = skip_count + 1, version = version + 1, updated_at = now(),
+            state = CASE WHEN skip_count = 0 THEN 'DEFERRED' ELSE 'SKIPPED' END,
+            ordinal = CASE WHEN skip_count = 0 THEN (
+                SELECT MAX(ordinal) + 1 FROM training_item WHERE owner_id = #{owner} AND session_id = #{session}
+            ) ELSE ordinal END
+        WHERE owner_id = #{owner} AND id = #{item.id}
+    </update>
+    <update id="skipRemaining">
+        UPDATE training_item SET state = 'SKIPPED', version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND session_id = #{session} AND state IN ('RECALL','REVEALED','DEFERRED')
+    </update>
+    <update id="finish">
+        UPDATE training_session SET status = #{status}, ended_at = #{now}, version = version + 1, updated_at = #{now}
+        WHERE owner_id = #{owner} AND id = #{id} AND status = 'ACTIVE'
+    </update>
+    <update id="graded">
+        UPDATE training_item SET state = 'GRADED', version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{item}
+    </update>
+    <select id="schedule" resultType="com.yitu.review.ReviewData$Schedule">
+        SELECT state, CAST(scheduler_state AS text), generation, version FROM card_schedule
+        WHERE owner_id = #{owner} AND card_id = #{card}
+    </select>
+    <update id="reschedule">
+        UPDATE card_schedule SET scheduler_state = CAST(#{next.after} AS jsonb), state = #{next.state},
+            due_at = #{next.due}, last_review_at = #{now}, stability = #{next.stability}, difficulty = #{next.difficulty},
+            step = #{next.step,jdbcType=INTEGER}, review_count = review_count + 1,
+            lapse_count = lapse_count + CASE WHEN #{next.lapse} THEN 1 ELSE 0 END, version = version + 1, updated_at = #{now}
+        WHERE owner_id = #{owner} AND card_id = #{card}
+    </update>
+    <select id="receipt" resultType="com.yitu.review.ReviewData$Receipt">
+        SELECT request_hash, CAST(grade_response AS text) FROM review_log
+        WHERE owner_id = #{owner} AND request_key = #{key}
+    </select>
+    <insert id="log">
+        INSERT INTO review_log (id, owner_id, item_id, card_id, generation, rating, request_key, request_hash,
+            reviewed_at, first_review, hint_used, recall_text, question_snapshot, answer_snapshot, prior_retrievability,
+            algorithm, library_version, policy_snapshot, state_before, state_after, library_review_log, next_due_at, grade_response)
+        VALUES (#{result.reviewId}, #{owner}, #{item.id}, #{item.cardId}, #{before.generation}, #{rating}, #{key}, #{hash},
+            #{result.reviewedAt}, CAST(#{before.state} AS text) = 'NEW', #{item.hintUsed}, #{item.recall},
+            #{item.question}, #{item.answer}, #{next.retrievability,jdbcType=DOUBLE}, 'FSRS-6', '1.0.0',
+            CAST(#{policy} AS jsonb), CAST(#{before.payload} AS jsonb), CAST(#{next.after} AS jsonb),
+            CAST(#{next.libraryLog} AS jsonb), #{result.nextDueAt}, CAST(#{response} AS jsonb))
+    </insert>
+</mapper>

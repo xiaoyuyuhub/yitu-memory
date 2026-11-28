@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.palace.PalaceMapper">
+    <insert id="initialize">
+        INSERT INTO palace_scene(id,owner_id,title,base_layout_version)
+        VALUES (gen_random_uuid(),#{owner},'我的记忆宫殿',#{base}) ON CONFLICT(owner_id) DO NOTHING
+    </insert>
+    <select id="head" resultType="com.yitu.palace.PalaceData$Head">
+        SELECT id,title,base_layout_version,CAST(revision AS text),grid_snap
+        FROM palace_scene WHERE owner_id=#{owner}
+        <if test="lock">FOR UPDATE</if>
+    </select>
+    <select id="items" resultType="com.yitu.palace.PalaceMapper$FlatItem">
+        SELECT id,kind,name,text_content,x,y,z,rotation_y_degrees,scale,width,height,color,
+            anchor,hidden,locked,asset_id,knowledge_card_id
+        FROM palace_object WHERE owner_id=#{owner} ORDER BY ordinal,id
+    </select>
+    <update id="advance">
+        UPDATE palace_scene SET revision=revision+1,grid_snap=#{grid},updated_at=now()
+        WHERE owner_id=#{owner} AND revision=CAST(#{revision} AS bigint)
+    </update>
+    <delete id="removeAbsent">
+        DELETE FROM palace_object WHERE owner_id=#{owner}
+        <if test="!items.isEmpty()">
+            AND id NOT IN <foreach collection="items" item="item" open="(" separator="," close=")">#{item.id}</foreach>
+        </if>
+    </delete>
+    <insert id="upsert">
+        INSERT INTO palace_object(id,owner_id,scene_id,ordinal,kind,name,text_content,x,y,z,
+            rotation_y_degrees,scale,width,height,color,anchor,hidden,locked,asset_id,knowledge_card_id)
+        VALUES <foreach collection="items" item="item" index="ordinal" separator=",">
+            (#{item.id},#{owner},#{scene},#{ordinal},#{item.kind},#{item.name},#{item.text},
+             #{item.position.x},#{item.position.y},#{item.position.z},#{item.rotationYDegrees},
+             #{item.scale},#{item.width,jdbcType=DOUBLE},#{item.height,jdbcType=DOUBLE},
+             #{item.color,jdbcType=VARCHAR},#{item.anchor},#{item.hidden},#{item.locked},
+             #{item.assetId,jdbcType=OTHER},#{item.knowledgeCardId,jdbcType=OTHER})
+        </foreach>
+        ON CONFLICT(id) DO UPDATE SET ordinal=EXCLUDED.ordinal,kind=EXCLUDED.kind,name=EXCLUDED.name,
+            text_content=EXCLUDED.text_content,x=EXCLUDED.x,y=EXCLUDED.y,z=EXCLUDED.z,
+            rotation_y_degrees=EXCLUDED.rotation_y_degrees,scale=EXCLUDED.scale,width=EXCLUDED.width,
+            height=EXCLUDED.height,color=EXCLUDED.color,anchor=EXCLUDED.anchor,hidden=EXCLUDED.hidden,
+            locked=EXCLUDED.locked,asset_id=EXCLUDED.asset_id,knowledge_card_id=EXCLUDED.knowledge_card_id,
+            updated_at=now()
+        WHERE palace_object.owner_id=EXCLUDED.owner_id AND palace_object.scene_id=EXCLUDED.scene_id
+    </insert>
+    <select id="hasCard" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM knowledge_card WHERE owner_id=#{owner} AND id=#{card})
+    </select>
+    <insert id="stage">
+        INSERT INTO import_job(id,owner_id,kind,status,content_hash,staging_key,report,target_revision,expires_at)
+        VALUES(#{id},#{owner},'PALACE_LAYOUT','VALIDATED',#{sha},CAST(#{id} AS text),CAST(#{payload} AS jsonb),
+               CAST(#{revision} AS bigint),#{expires})
+    </insert>
+    <select id="pending" resultType="com.yitu.palace.PalaceData$Import">
+        SELECT id,target_revision,status,CAST(report AS text),expires_at FROM import_job
+        WHERE owner_id=#{owner} AND id=#{id} AND kind='PALACE_LAYOUT' FOR UPDATE
+    </select>
+    <update id="applied">
+        UPDATE import_job SET status='SUCCEEDED',report='{}'::jsonb,updated_at=now()
+        WHERE owner_id=#{owner} AND id=#{id}
+    </update>
+    <delete id="clearExpired">
+        DELETE FROM import_job WHERE owner_id=#{owner} AND kind='PALACE_LAYOUT' AND expires_at &lt;= #{now}
+    </delete>
+</mapper>

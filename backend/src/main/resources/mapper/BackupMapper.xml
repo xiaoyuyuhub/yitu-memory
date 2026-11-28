@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.backup.BackupMapper">
+    <!-- 表名和排序键只能由 BackupData.Table 枚举提供。 -->
+    <select id="rows" resultType="string">
+        SELECT CAST(COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.${table.key}), '[]'::jsonb) AS text)
+        FROM ${table.relation} t WHERE t.owner_id=#{owner}
+    </select>
+    <delete id="remove">DELETE FROM ${table.relation} WHERE owner_id=#{owner}</delete>
+    <insert id="insert">
+        INSERT INTO ${table.relation}
+        SELECT * FROM jsonb_populate_recordset(NULL::${table.relation},CAST(#{rows} AS jsonb))
+    </insert>
+    <delete id="removeJobs">DELETE FROM ai_job WHERE owner_id=#{owner}</delete>
+    <select id="staged" resultType="com.yitu.backup.BackupData$Staged">
+        SELECT id, status, content_hash AS hash, CAST(report AS text), expires_at
+        FROM import_job WHERE owner_id=#{owner} AND id=#{id} AND kind='FULL_BACKUP' FOR UPDATE
+    </select>
+    <insert id="stage">
+        INSERT INTO import_job(id,owner_id,kind,status,content_hash,staging_key,report,expires_at)
+        VALUES (#{id},#{owner},'FULL_BACKUP','VALIDATED',#{hash},CAST(#{id} AS text),CAST(#{report} AS jsonb),#{expires})
+    </insert>
+    <update id="complete">
+        UPDATE import_job SET status='SUCCEEDED', staging_key=CAST(#{backup} AS text), updated_at=now()
+        WHERE owner_id=#{owner} AND id=#{id}
+    </update>
+    <select id="hasRecovery" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM import_job WHERE owner_id=#{owner} AND kind='FULL_BACKUP'
+           AND status='SUCCEEDED' AND staging_key=CAST(#{backup} AS text))
+    </select>
+    <select id="recoveries" resultType="java.util.UUID">
+        SELECT CAST(staging_key AS uuid) FROM import_job WHERE owner_id=#{owner} AND kind='FULL_BACKUP'
+        AND status='SUCCEEDED' ORDER BY updated_at DESC
+    </select>
+    <select id="referencesValid" resultType="boolean">
+        SELECT NOT EXISTS (
+          SELECT 1 FROM knowledge_card c LEFT JOIN card_schedule s ON s.card_id=c.id AND s.owner_id=c.owner_id
+          LEFT JOIN asset a ON a.id=c.visual_asset_id AND a.owner_id=c.owner_id
+          WHERE c.owner_id=#{owner} AND (s.card_id IS NULL OR s.algorithm&lt;&gt;'FSRS-6'
+            OR NOT jsonb_exists(s.scheduler_state,'state') OR (c.visual_asset_id IS NOT NULL AND a.kind NOT IN ('IMAGE','SVG')))
+        ) AND NOT EXISTS (
+          SELECT 1 FROM note_draft d JOIN asset a ON a.id=d.visual_asset_id AND a.owner_id=d.owner_id
+          WHERE d.owner_id=#{owner} AND a.kind NOT IN ('IMAGE','SVG')
+        ) AND NOT EXISTS (
+          SELECT 1 FROM palace_scene WHERE owner_id=#{owner} AND base_layout_version&lt;&gt;'apartment-v1'
+        ) AND NOT EXISTS (
+          SELECT 1 FROM palace_object o LEFT JOIN asset a ON a.id=o.asset_id AND a.owner_id=o.owner_id
+          WHERE o.owner_id=#{owner} AND (
+            o.kind NOT IN ('LABEL','SYMBOL','IMAGE','GLB','BOX','SPHERE','SOFA','TABLE','BED','FRIDGE','CABINET','DESK','ANIMAL')
+            OR (o.kind IN ('IMAGE','GLB')) &lt;&gt; (o.asset_id IS NOT NULL)
+            OR (o.kind='IMAGE' AND a.kind NOT IN ('IMAGE','SVG')) OR (o.kind='GLB' AND a.kind&lt;&gt;'GLB'))
+        ) AND (SELECT count(*) FROM palace_object WHERE owner_id=#{owner}) &lt;= #{palaceLimit}
+        AND NOT EXISTS (SELECT 1 FROM asset WHERE owner_id=#{owner} AND status&lt;&gt;'READY')
+    </select>
+    <select id="expire" resultType="java.util.UUID" affectData="true" flushCache="true">
+        DELETE FROM import_job WHERE owner_id=#{owner} AND kind='FULL_BACKUP'
+          AND status='VALIDATED' AND expires_at &lt;= #{now} RETURNING id
+    </select>
+    <delete id="dropPalaceTickets">DELETE FROM import_job WHERE owner_id=#{owner} AND kind='PALACE_LAYOUT'</delete>
+</mapper>

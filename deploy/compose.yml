@@ -1,0 +1,70 @@
+services:
+  db:
+    image: postgres:17.10-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    environment:
+      POSTGRES_DB: ${YITU_DB_NAME:-yitu}
+      POSTGRES_USER: ${YITU_DB_USER:-yitu}
+      POSTGRES_PASSWORD: ${YITU_DB_PASSWORD:?设置数据库密码}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+    environment:
+      YITU_BASE_PATH: ${YITU_BASE_PATH:-/yitu}
+      YITU_PUBLIC_HTTPS: ${YITU_PUBLIC_HTTPS:-false}
+      YITU_DB_URL: jdbc:postgresql://db:5432/${YITU_DB_NAME:-yitu}
+      YITU_DB_USER: ${YITU_DB_USER:-yitu}
+      YITU_DB_PASSWORD: ${YITU_DB_PASSWORD:?设置数据库密码}
+      YITU_INITIAL_USERNAME: ${YITU_INITIAL_USERNAME:-admin}
+      YITU_INITIAL_PASSWORD: ${YITU_INITIAL_PASSWORD:-}
+      YITU_AI_CHAT_PROVIDER: ${YITU_AI_CHAT_PROVIDER:-none}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      YITU_DATA_DIR: /data/yitu
+      YITU_BACKUP_DIR: /data/backups
+      YITU_MAX_BACKUP_MB: ${YITU_MAX_BACKUP_MB:-128}
+      YITU_MAX_BACKUP_EXPANDED_MB: ${YITU_MAX_BACKUP_EXPANDED_MB:-256}
+      YITU_MAX_BACKUP_DATA_MB: ${YITU_MAX_BACKUP_DATA_MB:-128}
+      YITU_MAX_IMAGE_MB: ${YITU_MAX_IMAGE_MB:-8}
+      YITU_MAX_GLB_MB: ${YITU_MAX_GLB_MB:-30}
+      YITU_MAX_UPLOAD_MB: ${YITU_MAX_UPLOAD_MB:-32}
+    volumes:
+      - media:/data/yitu
+      - backups:/data/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [data, web]
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/frontend.Dockerfile
+    environment:
+      YITU_BASE_PATH: ${YITU_BASE_PATH:-/yitu}
+      YITU_PUBLIC_HTTPS: ${YITU_PUBLIC_HTTPS:-false}
+      YITU_MAX_REQUEST_BODY: ${YITU_MAX_REQUEST_BODY:-128m}
+    ports:
+      - "${YITU_WEB_BIND:-127.0.0.1}:${YITU_WEB_PORT:-8088}:8080"
+    depends_on: [app]
+    networks: [web]
+
+volumes:
+  database:
+  media:
+  backups:
+
+networks:
+  data:
+    internal: true
+  web:

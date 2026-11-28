@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.asset.AssetMapper">
+    <select id="find" resultType="com.yitu.asset.AssetService$Stored">
+        SELECT id, kind, mime, original_name, storage_key, sha256, byte_size, width, height
+        FROM asset WHERE owner_id = #{owner} AND id = #{id} AND status = 'READY'
+    </select>
+    <!-- 保留有效的布局凭证和所有持久引用。全量 ZIP 内已经保留了独立字节。 -->
+    <sql id="unused">
+        a.owner_id=#{owner} AND a.status='READY' AND a.created_at &lt;= now() - interval '24 hours'
+        AND NOT EXISTS (SELECT 1 FROM note_draft d WHERE d.owner_id=a.owner_id AND d.visual_asset_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM knowledge_card c WHERE c.owner_id=a.owner_id AND c.visual_asset_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM palace_object p WHERE p.owner_id=a.owner_id AND p.asset_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM ai_job j WHERE j.owner_id=a.owner_id AND j.result_asset_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM asset other WHERE other.owner_id=a.owner_id AND other.preview_asset_id=a.id)
+        AND NOT EXISTS (
+            SELECT 1 FROM import_job j JOIN LATERAL jsonb_array_elements(j.report->'objects') o ON true
+            WHERE j.owner_id=a.owner_id AND j.kind='PALACE_LAYOUT' AND j.status='VALIDATED' AND j.expires_at &gt; now()
+            AND o->>'assetId'=CAST(a.id AS text)
+        )
+    </sql>
+    <select id="unused" resultType="com.yitu.asset.AssetService$Unused">
+        SELECT a.id,a.original_name,a.byte_size FROM asset a
+        WHERE <include refid="unused"/> ORDER BY a.created_at,a.id LIMIT 100
+    </select>
+    <select id="removeUnused" resultType="string" affectData="true" flushCache="true">
+        DELETE FROM asset a WHERE <include refid="unused"/> AND a.id IN
+        <foreach item="id" collection="ids" open="(" separator="," close=")">#{id}</foreach>
+        RETURNING a.storage_key
+    </select>
+    <insert id="insert">
+        INSERT INTO asset (id, owner_id, kind, mime, original_name, storage_key, sha256,
+            byte_size, width, height, status)
+        VALUES (#{asset.id}, #{owner}, #{asset.kind}, #{asset.mime}, #{asset.originalName}, #{asset.storageKey},
+            #{asset.sha256}, #{asset.byteSize}, #{asset.width,jdbcType=INTEGER}, #{asset.height,jdbcType=INTEGER}, 'READY')
+    </insert>
+</mapper>

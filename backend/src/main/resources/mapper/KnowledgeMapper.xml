@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.knowledge.KnowledgeMapper">
+    <sql id="noteColumns">
+        id, title, original, category, requested_type, allow_ai, status, CAST(version AS text), updated_at
+    </sql>
+    <sql id="draftColumns">
+        id, note_id, title, category, memory_type, question, answer, mnemonic, practice_scene,
+        visual_asset_id, CAST(version AS text)
+    </sql>
+    <sql id="cardColumns">
+        c.id, c.source_note_id, c.title, c.original, c.category, c.memory_type, c.question, c.answer,
+        c.mnemonic, c.practice_scene, c.visual_asset_id, c.allow_ai, c.archived, CAST(c.version AS text),
+        c.updated_at, s.due_at
+    </sql>
+
+    <select id="listNotes" resultType="com.yitu.knowledge.KnowledgeData$Note">
+        SELECT <include refid="noteColumns"/> FROM note
+        WHERE owner_id = #{owner} AND status != 'DELETED'
+        <if test="status != null">AND status = #{status}</if>
+        <if test="q != ''">AND position(lower(#{q}) in lower(title || ' ' || category || ' ' || original)) &gt; 0</if>
+        ORDER BY updated_at DESC, id
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="note" resultType="com.yitu.knowledge.KnowledgeData$Note">
+        SELECT <include refid="noteColumns"/> FROM note WHERE owner_id = #{owner} AND id = #{id}
+    </select>
+    <select id="lockNote" resultType="com.yitu.knowledge.KnowledgeData$Note">
+        SELECT <include refid="noteColumns"/> FROM note WHERE owner_id = #{owner} AND id = #{id} FOR UPDATE
+    </select>
+    <select id="receipt" resultType="com.yitu.knowledge.KnowledgeData$CreateReceipt">
+        SELECT id, create_hash FROM note WHERE owner_id = #{owner} AND create_key = #{key}
+    </select>
+    <insert id="createNote">
+        INSERT INTO note (id, owner_id, title, original, category, requested_type, allow_ai, status, create_key, create_hash)
+        VALUES (#{note}, #{owner}, #{input.title}, #{input.original}, COALESCE(#{input.category,jdbcType=VARCHAR}, ''),
+            #{input.requestedType}, #{input.allowAi}, 'INBOX', #{key}, #{hash})
+        ON CONFLICT (owner_id, create_key) DO NOTHING
+    </insert>
+    <update id="updateNote">
+        UPDATE note SET title = #{input.title}, original = #{input.original}, category = COALESCE(#{input.category,jdbcType=VARCHAR}, ''),
+            requested_type = #{input.requestedType}, allow_ai = #{input.allowAi},
+            version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{note}
+    </update>
+    <update id="setNoteStatus">
+        UPDATE note SET status = #{status}, updated_at = now(),
+            version = version + CASE WHEN #{status} = 'REVIEW_READY' THEN 0 ELSE 1 END
+        WHERE owner_id = #{owner} AND id = #{id}
+    </update>
+    <select id="draft" resultType="com.yitu.knowledge.KnowledgeData$Draft">
+        SELECT <include refid="draftColumns"/> FROM note_draft WHERE owner_id = #{owner} AND id = #{id}
+    </select>
+    <select id="draftForNote" resultType="com.yitu.knowledge.KnowledgeData$Draft">
+        SELECT <include refid="draftColumns"/> FROM note_draft WHERE owner_id = #{owner} AND note_id = #{note}
+    </select>
+    <insert id="createDraft">
+        INSERT INTO note_draft (id, owner_id, note_id, source_note_version, title, category, memory_type, origin)
+        VALUES (gen_random_uuid(), #{owner}, #{note.id}, CAST(#{note.version} AS bigint),
+            #{note.title}, #{note.category}, #{type}, 'MANUAL')
+    </insert>
+    <update id="updateDraft">
+        UPDATE note_draft SET title = #{content.title}, category = COALESCE(#{content.category,jdbcType=VARCHAR}, ''),
+            memory_type = #{content.memoryType}, question = COALESCE(#{content.question,jdbcType=VARCHAR}, ''),
+            answer = COALESCE(#{content.answer,jdbcType=VARCHAR}, ''), mnemonic = COALESCE(#{content.mnemonic,jdbcType=VARCHAR}, ''),
+            practice_scene = COALESCE(#{content.practiceScene,jdbcType=VARCHAR}, ''),
+            visual_asset_id = #{content.visualAssetId,jdbcType=OTHER},
+            visual_source = CASE WHEN CAST(#{content.visualAssetId,jdbcType=OTHER} AS uuid) IS NULL THEN 'NONE'
+                WHEN #{content.visualAssetId,jdbcType=OTHER} = visual_asset_id THEN visual_source ELSE 'UPLOAD' END,
+            source_note_version = CAST(#{sourceVersion} AS bigint), version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{id}
+    </update>
+    <select id="draftSourceVersion" resultType="string">
+        SELECT CAST(source_note_version AS text) FROM note_draft WHERE owner_id = #{owner} AND id = #{id}
+    </select>
+    <select id="confirmation" resultType="com.yitu.knowledge.KnowledgeData$Confirmation">
+        SELECT confirmation_key, CAST(confirmed_draft_version AS text) FROM note_draft
+        WHERE owner_id = #{owner} AND id = #{id} AND confirmation_key IS NOT NULL
+    </select>
+    <select id="confirmedDraftForKey" resultType="java.util.UUID">
+        SELECT id FROM note_draft WHERE owner_id = #{owner} AND confirmation_key = #{key}
+    </select>
+    <update id="markConfirmed">
+        UPDATE note_draft SET confirmation_key = #{key}, confirmed_draft_version = CAST(#{version} AS bigint)
+        WHERE owner_id = #{owner} AND id = #{id}
+    </update>
+    <select id="listCards" resultType="com.yitu.knowledge.KnowledgeData$Card">
+        SELECT <include refid="cardColumns"/> FROM knowledge_card c
+        JOIN card_schedule s ON s.owner_id = c.owner_id AND s.card_id = c.id
+        WHERE c.owner_id = #{owner}
+        <if test="archived != null">AND c.archived = #{archived}</if>
+        <if test="type != null">AND c.memory_type = #{type}</if>
+        <if test="q != ''">AND position(lower(#{q}) in lower(c.title || ' ' || c.category || ' ' || c.original)) &gt; 0</if>
+        ORDER BY c.updated_at DESC, c.id
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="card" resultType="com.yitu.knowledge.KnowledgeData$Card">
+        SELECT <include refid="cardColumns"/> FROM knowledge_card c
+        JOIN card_schedule s ON s.owner_id = c.owner_id AND s.card_id = c.id
+        WHERE c.owner_id = #{owner} AND c.id = #{id}
+    </select>
+    <select id="cardForNote" resultType="java.util.UUID">
+        SELECT id FROM knowledge_card WHERE owner_id = #{owner} AND source_note_id = #{note}
+    </select>
+    <insert id="createCard">
+        INSERT INTO knowledge_card (id, owner_id, source_note_id, title, original, category, memory_type, question,
+            answer, mnemonic, practice_scene, visual_asset_id, visual_source, allow_ai, visual_scene, visual_prompt)
+        SELECT #{id}, #{owner}, #{note.id}, #{draft.title}, #{note.original}, #{draft.category}, #{draft.memoryType},
+            #{draft.question}, #{draft.answer}, #{draft.mnemonic}, #{draft.practiceScene}, visual_asset_id,
+            visual_source, #{note.allowAi}, visual_scene, visual_prompt FROM note_draft
+        WHERE owner_id = #{owner} AND id = #{draft.id}
+    </insert>
+    <update id="updateCard">
+        UPDATE knowledge_card SET title = #{input.content.title}, original = #{input.original},
+            category = COALESCE(#{input.content.category,jdbcType=VARCHAR}, ''), memory_type = #{input.content.memoryType},
+            question = #{input.content.question}, answer = #{input.content.answer},
+            mnemonic = COALESCE(#{input.content.mnemonic,jdbcType=VARCHAR}, ''),
+            practice_scene = COALESCE(#{input.content.practiceScene,jdbcType=VARCHAR}, ''), allow_ai = #{input.allowAi},
+            visual_asset_id = #{input.content.visualAssetId,jdbcType=OTHER},
+            visual_source = CASE WHEN CAST(#{input.content.visualAssetId,jdbcType=OTHER} AS uuid) IS NULL THEN 'NONE'
+                WHEN #{input.content.visualAssetId,jdbcType=OTHER} = visual_asset_id THEN visual_source ELSE 'UPLOAD' END,
+            version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{id} AND version = CAST(#{input.version} AS bigint)
+    </update>
+    <update id="archiveCard">
+        UPDATE knowledge_card SET archived = #{input.archived}, version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{id} AND version = CAST(#{input.version} AS bigint)
+    </update>
+    <insert id="initializeSchedule">
+        INSERT INTO card_schedule (card_id, owner_id, algorithm, library_version, policy_version,
+            scheduler_state, state, due_at)
+        VALUES (#{card}, #{owner}, 'FSRS-6', '1.0.0', 'v1', CAST(#{state} AS jsonb), 'NEW', #{due})
+        ON CONFLICT (card_id) DO UPDATE SET generation = card_schedule.generation + 1,
+            scheduler_state = EXCLUDED.scheduler_state, state = 'NEW', due_at = EXCLUDED.due_at,
+            last_review_at = NULL, stability = NULL, difficulty = NULL, step = NULL,
+            review_count = 0, lapse_count = 0, version = card_schedule.version + 1, updated_at = now()
+        WHERE card_schedule.owner_id = EXCLUDED.owner_id
+    </insert>
+</mapper>

@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.knowledge.AiJobMapper">
+    <sql id="columns">
+        id, owner_id, note_id, draft_id, card_id, parent_job_id, kind, status, target_version,
+        CAST(input_snapshot AS text) AS snapshot, input_hash, requested_model, attempt, attempt_in_cycle,
+        lease_token, result_draft_id, result_asset_id, error_code, safe_error, updated_at
+    </sql>
+    <select id="visuals" resultType="com.yitu.knowledge.AiData$Visual">
+        SELECT image.asset_id,image.card_id,image.note_id,image.title,image.source,a.mime FROM (
+            SELECT c.visual_asset_id AS asset_id,c.id AS card_id,c.source_note_id AS note_id,
+                c.title,c.visual_source AS source,c.updated_at
+            FROM knowledge_card c WHERE c.owner_id=#{owner} AND c.visual_asset_id IS NOT NULL AND NOT c.archived
+            UNION ALL
+            SELECT d.visual_asset_id,CAST(NULL AS uuid),n.id,d.title,d.visual_source,d.updated_at
+            FROM note_draft d JOIN note n ON n.id=d.note_id
+            WHERE d.owner_id=#{owner} AND d.visual_asset_id IS NOT NULL AND n.status NOT IN ('CONVERTED','DELETED')
+        ) image JOIN asset a ON a.id=image.asset_id AND a.owner_id=#{owner} AND a.status='READY'
+        ORDER BY image.updated_at DESC,image.asset_id,image.card_id,image.note_id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="visualHint" resultType="com.yitu.knowledge.AiData$VisualHint">
+        SELECT visual_scene,visual_prompt
+        <choose>
+            <when test="target.name() == 'CARD'">FROM knowledge_card</when>
+            <otherwise>FROM note_draft</otherwise>
+        </choose>
+        WHERE owner_id=#{owner} AND id=#{id}
+    </select>
+    <select id="get" resultType="com.yitu.knowledge.AiData$Job">
+        SELECT <include refid="columns"/> FROM ai_job WHERE owner_id=#{owner} AND id=#{id}
+    </select>
+    <select id="lock" resultType="com.yitu.knowledge.AiData$Job">
+        SELECT <include refid="columns"/> FROM ai_job WHERE owner_id=#{owner} AND id=#{id} FOR UPDATE
+    </select>
+    <!-- 仍在执行不代表租约仍然有效；行锁使后续更新与有效性检查共享事务。 -->
+    <select id="holdsLease" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM ai_job WHERE owner_id=#{job.owner} AND id=#{job.id}
+            AND status='RUNNING' AND lease_token=#{job.lease} AND lease_until &gt; clock_timestamp()
+            FOR UPDATE
+        )
+    </select>
+    <select id="recent" resultType="com.yitu.knowledge.AiData$Job">
+        SELECT <include refid="columns"/> FROM ai_job WHERE owner_id=#{owner}
+        <choose>
+            <when test="target.name() == 'NOTE'">AND note_id=#{id}</when>
+            <when test="target.name() == 'DRAFT'">AND draft_id=#{id}</when>
+            <otherwise>AND card_id=#{id}</otherwise>
+        </choose>
+        ORDER BY created_at DESC,id DESC LIMIT 12
+    </select>
+    <select id="byKey" resultType="com.yitu.knowledge.AiData$Job">
+        SELECT <include refid="columns"/> FROM ai_job WHERE owner_id=#{owner} AND request_key=#{key}
+    </select>
+    <select id="openCount" resultType="int">
+        SELECT COUNT(*)::int FROM ai_job WHERE owner_id=#{owner} AND status IN ('QUEUED','RUNNING')
+    </select>
+    <select id="duplicate" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM ai_job WHERE owner_id=#{owner} AND kind=#{kind}
+        AND status IN ('QUEUED','RUNNING')
+        <choose>
+            <when test="kind.name() == 'ANALYZE'">AND note_id=#{source.noteId}</when>
+            <when test="source.draftId != null">AND draft_id=#{source.draftId}</when>
+            <otherwise>AND card_id=#{source.cardId}</otherwise>
+        </choose>
+        )
+    </select>
+    <insert id="enqueue">
+        INSERT INTO ai_job (id,owner_id,note_id,draft_id,card_id,parent_job_id,kind,status,phase,
+             request_key,target_version,input_snapshot,input_hash,prompt_version,requested_model)
+        VALUES (#{id},#{owner},#{source.noteId,jdbcType=OTHER},#{source.draftId,jdbcType=OTHER},
+             #{source.cardId,jdbcType=OTHER},#{parent,jdbcType=OTHER},#{kind},'QUEUED','WAITING',
+             #{key},#{source.version},CAST(#{snapshot} AS jsonb),#{hash},'v1',#{model})
+    </insert>
+    <update id="recover">
+        UPDATE ai_job SET status=CASE WHEN attempt_in_cycle &gt;= #{max} THEN 'FAILED' ELSE 'QUEUED' END,
+            phase='LEASE_EXPIRED', lease_token=NULL, lease_until=NULL, next_attempt_at=now(),
+            finished_at=CASE WHEN attempt_in_cycle &gt;= #{max} THEN now() ELSE NULL END,
+            error_code='LEASE_EXPIRED',safe_error='上次执行超时或中断',updated_at=now()
+        WHERE status='RUNNING' AND lease_until &lt;= now()
+    </update>
+    <select id="claim" resultType="com.yitu.knowledge.AiData$Job" affectData="true" flushCache="true">
+        UPDATE ai_job SET status='RUNNING',phase='CALLING',lease_token=#{lease},
+            lease_until=now() + #{seconds} * interval '1 second',attempt=attempt+1,
+            attempt_in_cycle=attempt_in_cycle+1,updated_at=now(),error_code=NULL,safe_error=NULL
+        WHERE id=(SELECT id FROM ai_job WHERE status='QUEUED' AND next_attempt_at &lt;= now()
+            ORDER BY next_attempt_at,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING <include refid="columns"/>
+    </select>
+    <update id="cancel">
+        UPDATE ai_job SET status='CANCELLED',phase='CANCELLED',lease_token=NULL,lease_until=NULL,
+            updated_at=now(),finished_at=now(),safe_error='任务已取消'
+        WHERE owner_id=#{owner} AND id=#{id} AND status IN ('QUEUED','RUNNING')
+    </update>
+    <update id="retry">
+        UPDATE ai_job SET status='QUEUED',phase='WAITING',attempt_in_cycle=0,updated_at=now(),
+            next_attempt_at=now(),finished_at=NULL,error_code=NULL,safe_error=NULL
+        WHERE owner_id=#{owner} AND id=#{id} AND status='FAILED'
+    </update>
+    <update id="success">
+        UPDATE ai_job SET status='SUCCEEDED',phase='DONE',lease_token=NULL,lease_until=NULL,
+            updated_at=now(),finished_at=now(),result_draft_id=#{draft,jdbcType=OTHER},
+            result_asset_id=#{asset,jdbcType=OTHER},actual_model=#{result.model,jdbcType=VARCHAR},
+            input_tokens=#{result.inputTokens,jdbcType=BIGINT},output_tokens=#{result.outputTokens,jdbcType=BIGINT},
+            safe_error=#{message,jdbcType=VARCHAR}
+        WHERE id=#{job.id} AND owner_id=#{job.owner} AND lease_token=#{job.lease} AND status='RUNNING'
+    </update>
+    <update id="failure">
+        UPDATE ai_job SET status=CASE WHEN CAST(#{delay,jdbcType=INTEGER} AS int) IS NULL THEN 'FAILED' ELSE 'QUEUED' END,
+            phase='ERROR',lease_token=NULL,lease_until=NULL,updated_at=now(),error_code=#{code},safe_error=#{message},
+            next_attempt_at=now() + COALESCE(#{delay,jdbcType=INTEGER},0) * interval '1 second',
+            finished_at=CASE WHEN CAST(#{delay,jdbcType=INTEGER} AS int) IS NULL THEN now() ELSE NULL END
+        WHERE id=#{job.id} AND owner_id=#{job.owner} AND lease_token=#{job.lease} AND status='RUNNING' AND lease_until &gt; clock_timestamp()
+    </update>
+    <update id="saveSuggestion">
+        UPDATE note_draft SET source_note_version=#{version},title=#{value.title},category=#{value.category},
+            memory_type=#{value.memoryType},question=#{value.question},answer=#{value.answer},
+            mnemonic=#{value.mnemonic},practice_scene=#{value.practiceScene},visual_scene=#{value.visualScene},
+            visual_prompt=#{value.visualPrompt},origin='AI',version=version+1,updated_at=now()
+        WHERE owner_id=#{owner} AND id=#{draft}
+    </update>
+    <update id="draftSvg">
+        UPDATE note_draft SET visual_asset_id=#{asset},visual_source='DEEPSEEK_SVG',
+            version=version+1,updated_at=now() WHERE owner_id=#{owner} AND id=#{id}
+    </update>
+    <update id="cardSvg">
+        UPDATE knowledge_card SET visual_asset_id=#{asset},visual_source='DEEPSEEK_SVG',
+            version=version+1,updated_at=now() WHERE owner_id=#{owner} AND id=#{id}
+    </update>
+</mapper>

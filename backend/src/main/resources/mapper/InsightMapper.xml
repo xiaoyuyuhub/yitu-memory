@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.yitu.insights.InsightMapper">
+    <select id="summary" resultType="com.yitu.insights.InsightData$Summary">
+        WITH cards AS (
+            SELECT COUNT(*)::int AS active,
+                (COUNT(*) FILTER (WHERE s.state != 'NEW' AND s.due_at &lt;= #{now}))::int AS due
+            FROM knowledge_card c JOIN card_schedule s ON c.id = s.card_id
+            WHERE c.owner_id = #{owner} AND NOT c.archived
+        ), reviews AS (
+            SELECT (COUNT(*) FILTER (WHERE source = 'NATIVE' AND reviewed_at &gt;= #{from} AND reviewed_at &lt; #{until}))::int AS today,
+                COUNT(*)::int AS total,
+                ROUND(COUNT(*) FILTER (WHERE NOT hint_used AND rating IN (3,4)) * 1.0
+                    / NULLIF(COUNT(*) FILTER (WHERE NOT hint_used), 0), 4) AS accuracy
+            FROM review_log WHERE owner_id = #{owner}
+        )
+        SELECT cards.active, cards.due, reviews.today, reviews.total,
+            (SELECT COUNT(*)::int FROM practice_log WHERE owner_id = #{owner}), reviews.accuracy
+        FROM cards CROSS JOIN reviews
+    </select>
+
+    <select id="trend" resultType="com.yitu.insights.InsightData$DayCount">
+        WITH days AS (SELECT CAST(#{start} AS date) + d AS day FROM generate_series(0, 6) d),
+        counts AS (
+            SELECT CAST(reviewed_at AT TIME ZONE #{zone} AS date) AS day, COUNT(*)::int AS count
+            FROM review_log WHERE owner_id = #{owner} AND reviewed_at &gt;= #{from} AND reviewed_at &lt; #{until}
+            GROUP BY 1
+        )
+        SELECT days.day, COALESCE(counts.count, 0) FROM days LEFT JOIN counts USING (day) ORDER BY days.day
+    </select>
+
+    <select id="forecast" resultType="com.yitu.insights.InsightData$DayCount">
+        WITH days AS (SELECT CAST(#{start} AS date) + d AS day FROM generate_series(0, 6) d),
+        counts AS (
+            SELECT CAST(s.due_at AT TIME ZONE #{zone} AS date) AS day, COUNT(*)::int AS count
+            FROM knowledge_card c JOIN card_schedule s ON c.id = s.card_id
+            WHERE c.owner_id = #{owner} AND NOT c.archived AND s.state != 'NEW'
+                AND s.due_at &gt;= #{from} AND s.due_at &lt; #{until}
+            GROUP BY 1
+        )
+        SELECT days.day, COALESCE(counts.count, 0) FROM days LEFT JOIN counts USING (day) ORDER BY days.day
+    </select>
+
+    <select id="weak" resultType="com.yitu.insights.InsightData$WeakCard">
+        SELECT c.id, c.title, s.lapse_count, s.difficulty, s.due_at
+        FROM knowledge_card c JOIN card_schedule s ON c.id = s.card_id
+        WHERE c.owner_id = #{owner} AND NOT c.archived AND s.state != 'NEW'
+            AND (s.due_at &lt;= #{now} OR s.lapse_count &gt; 0 OR s.state = 'RELEARNING')
+        ORDER BY (s.due_at &lt;= #{now}) DESC, s.lapse_count DESC, s.difficulty DESC NULLS LAST, s.due_at, c.id
+        LIMIT 10
+    </select>
+    <select id="cardExists" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM knowledge_card WHERE owner_id = #{owner} AND id = #{card})
+    </select>
+    <select id="reviews" resultType="com.yitu.insights.InsightData$CardReview">
+        SELECT id, generation, rating, hint_used, recall_text, question_snapshot, answer_snapshot, reviewed_at, next_due_at, source
+        FROM review_log WHERE owner_id = #{owner} AND card_id = #{card}
+        ORDER BY reviewed_at DESC, id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="practices" resultType="com.yitu.insights.InsightData$CardPractice">
+        SELECT id, kind, content, updated_at FROM practice_log WHERE owner_id = #{owner} AND card_id = #{card}
+        ORDER BY updated_at DESC, id LIMIT #{limit} OFFSET #{offset}
+    </select>
+</mapper>

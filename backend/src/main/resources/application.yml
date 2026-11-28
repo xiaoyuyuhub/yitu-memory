@@ -1,0 +1,66 @@
+server:
+  port: 8080
+  forward-headers-strategy: framework
+  servlet:
+    context-path: ${YITU_BASE_PATH:/yitu}
+    session:
+      cookie:
+        name: YITU_SESSION
+        path: ${YITU_BASE_PATH:/yitu}
+        http-only: true
+        secure: ${YITU_PUBLIC_HTTPS:false}
+        same-site: lax
+      tracking-modes: cookie
+spring:
+  datasource:
+    url: ${YITU_DB_URL}
+    username: ${YITU_DB_USER}
+    password: ${YITU_DB_PASSWORD}
+  http:
+    clients:
+      imperative:
+        factory: jdk
+      connect-timeout: ${YITU_AI_CONNECT_TIMEOUT:10s}
+      read-timeout: ${YITU_AI_READ_TIMEOUT:120s}
+  ai:
+    model:
+      chat: ${YITU_AI_CHAT_PROVIDER:none}
+    deepseek:
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      api-key: ${DEEPSEEK_API_KEY:}
+      chat:
+        model: ${DEEPSEEK_MODEL:deepseek-flash}
+        thinking:
+          type: disabled
+    retry:
+      max-attempts: 1
+  servlet:
+    multipart:
+      max-file-size: ${YITU_MAX_GLB_MB:30}MB
+      max-request-size: ${YITU_MAX_UPLOAD_MB:32}MB
+mybatis:
+  type-handlers-package: com.yitu.common.mybatis
+  configuration:
+    map-underscore-to-camel-case: true
+  mapper-locations: classpath:/mapper/*.xml
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+yitu:
+  ai:
+    max-attempts: ${YITU_AI_MAX_ATTEMPTS:3}
+    queue-limit: ${YITU_AI_QUEUE_LIMIT:20}
+  assets:
+    dir: ${YITU_DATA_DIR:./var/yitu}
+    max-image-mb: ${YITU_MAX_IMAGE_MB:8}
+    max-glb-mb: ${YITU_MAX_GLB_MB:30}
+  auth:
+    initial-username: ${YITU_INITIAL_USERNAME:admin}
+    initial-password: ${YITU_INITIAL_PASSWORD:}
+  backup:
+    dir: ${YITU_BACKUP_DIR:${yitu.assets.dir}/backups}
+    max-zip-mb: ${YITU_MAX_BACKUP_MB:128}
+    max-expanded-mb: ${YITU_MAX_BACKUP_EXPANDED_MB:256}
+    max-data-mb: ${YITU_MAX_BACKUP_DATA_MB:128}
