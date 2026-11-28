@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { api } from '../api/business'
+import { ElMessageBox } from 'element-plus'
+import { ApiError, api, apiUrl } from '../api/business'
 /**
  * 联想图片面板工作在成品的编辑版本上。
  * 成品问答表单与图像任务互相独立。
@@ -12,6 +13,7 @@ import { api } from '../api/business'
 import AiPanel from '../ai/AiPanel.vue'
 import CardHistory from '../review/CardHistory.vue'
 import ContentFields from '../knowledge/ContentFields.vue'
+import { compareCard, describeField, mergeCard } from '../knowledge/cardComparison'
 import { contentFrom, memoryTypes } from '../knowledge/types'
 import type { Card, Content, Page } from '../knowledge/types'
 import { useAction } from '../common/useAction'
@@ -51,6 +53,32 @@ const uploading = ref(false)
 const query = ref('')
 const type = ref('')
 const archived = ref(false)
+/**
+ * 布局在窄屏上只展示一栏。
+ * 保存进入详情前的列表位置，返回时恢复之前的浏览上下文。
+ * 宽屏沿用同一详情组件并排显示列表。
+ */
+const listScroll = ref(0)
+const detailHeading = ref<HTMLElement>()
+const libraryList = ref<HTMLElement>()
+
+/**
+ * 发生版本冲突时保留本地表单与打开时的快照。
+ * 只额外读取一份最新卡片，以区分本地和远端各自改动的字段。
+ * 采用本地改动时只覆盖本次确切改过的字段。
+ * 用户确认合并后先回到编辑表单，再决定是否保存。
+ */
+const latest = ref<Card>()
+/**
+ * 对照由三个版本即时生成，
+ * 不保存一份可能落后的第四个表单。
+ * 只要离开详情或切换卡片，冲突快照一并清掉。
+ * 本地正文和关联素材作为同一次编辑比较。
+ * 排期重置是独立的一次性动作，不参与正文字段选择。
+ */
+const comparison = computed(() => selected.value && content.value && latest.value
+  ? compareCard(selected.value, { ...content.value, original: original.value, allowAi: allowAi.value }, latest.value)
+  : [])
 
 /**
  * 路由切换和横向换卡统一保护未保存的原文及问答。
@@ -94,9 +122,54 @@ onBeforeRouteLeave((target) => target.name === 'login' || canLeave())
 function select(id: string) {
   if (!canLeave()) return
   return run(async () => {
+    // 在详情替换布局前记录列表可见位置。
+    listScroll.value = window.scrollY
     await open(id)
     await router.replace({ name: 'library', query: { ...route.query, card: id } })
+    await focusDetail()
   })
+}
+
+/**
+ * 触摸屏打开详情后把阅读起点移动到标题。
+ * 桌面的并排方式保留当前位置。
+ * 读屏用户可在窄屏直接听到新区域名称。
+ */
+async function focusDetail() {
+  // 与单列样式采用同一个断点，桌面仍可浏览左栏而不改变页面滚动。
+  if (!window.matchMedia('(max-width: 900px)').matches) return
+  await nextTick()
+  window.scrollTo(0, 0)
+  detailHeading.value?.focus({ preventScroll: true })
+}
+
+/**
+ * 关闭详情保留列表筛选及滚动位置。
+ * 焦点回到之前选中的卡，方便继续向下选择。
+ * 如果卡片已经不在列表，焦点返回筛选区附近。
+ */
+async function backToList() {
+  if (!canLeave()) return
+  const card = selected.value?.id
+  /**
+   * 列表一直保持挂载，只用 CSS 隐藏。
+   * 搜索词、当前页码和筛选因此由原组件继续持有。
+   * 路由清掉深链接后，刷新会停留在列表入口。
+   * 如果打开的是深链接，缺省返回位置是列表开头。
+   */
+  await run(async () => {
+    selected.value = undefined
+    content.value = undefined
+    latest.value = undefined
+    await router.replace({ name: 'library', query: { ...route.query, card: undefined } })
+  })
+  // 等待动作锁解除，目标按钮重新可聚焦后再恢复浏览位置。
+  await nextTick()
+  window.scrollTo(0, listScroll.value)
+  const button = libraryList.value?.querySelector<HTMLButtonElement>(`[data-card-id="${card}"]`)
+  // 筛选后的列表可能已移除该卡，此时回到列表面板仍可继续使用键盘。
+  const focusTarget = button ?? libraryList.value
+  focusTarget?.focus({ preventScroll: true })
 }
 
 /**
@@ -124,6 +197,7 @@ async function open(id: string) {
  * 后续保存再次勾选才会启动新学习周期。
  */
 function apply(card: Card) {
+  latest.value = undefined
   selected.value = card
   content.value = contentFrom(card)
   original.value = card.original
@@ -157,13 +231,58 @@ async function load(page = 1) {
  */
 async function save() {
   if (!selected.value || !content.value) return
-  const card = await api<Card>(`cards/${selected.value.id}`, 'PUT', {
-    version: selected.value.version, original: original.value, allowAi: allowAi.value,
-    content: content.value, resetSchedule: resetSchedule.value,
-  })
-  apply(card)
+  /**
+   * 发送前读取最后接受的版本。
+   * 接口返回冲突时保留选中卡对象作为旧基准。
+   * 再次读取只能更新对照区域，不能刷新编辑输入。
+   * 鉴权或校验失败交由统一提示，原表单仍可处理。
+   * 成功时由服务端回包重建基准和表单。
+   */
+  const id = selected.value.id
+  try {
+    const saved = await api<Card>(`cards/${id}`, 'PUT', {
+      version: selected.value.version, original: original.value, allowAi: allowAi.value,
+      content: content.value, resetSchedule: resetSchedule.value,
+    })
+    apply(saved)
+  } catch (cause) {
+    if (!(cause instanceof ApiError) || cause.status !== 409) throw cause
+    // 只在版本竞争时读最新卡片；查询失败仍保留用户输入。
+    latest.value = await api<Card>(`cards/${id}`)
+    return
+  }
   await load(cards.value.page)
   message.value = '知识卡已保存。'
+}
+
+/**
+ * 两种决策都先以最新版本为基准。
+ * 有重叠时沿用用户已经看过的本地值。
+ * 远端独有的改动直接保留。
+ * 手动重置排期仍是用户的一次性选择。
+ */
+function resolveConflict(keepMine: boolean) {
+  const remote = latest.value
+  if (!remote) return
+  /**
+   * 应用最新卡片会清除比较引用，先保存本次决策需要的差异和排期选项。
+   * 合并只更新表单，可以撤销至刚拿到的最新版。
+   * 另一个请求仍可能比下一次提交早，因此再次保存仍带版本。
+   * 用户放弃本地输入时，一并清除先前勾选的排期重置。
+   */
+  const changes = comparison.value
+  const reset = resetSchedule.value
+  apply(remote)
+  if (keepMine && content.value) {
+    const { original: mergedOriginal, allowAi: mergedAi, ...mergedContent } = mergeCard(
+      { ...content.value, original: original.value, allowAi: allowAi.value }, changes,
+    )
+    original.value = mergedOriginal
+    allowAi.value = mergedAi
+    content.value = mergedContent
+    resetSchedule.value = reset
+  }
+  message.value = keepMine ? '已合并到最新版本。请检查，再保存知识卡。' : '已载入最新版本。'
 }
 
 /**
@@ -191,6 +310,55 @@ async function archive() {
 }
 
 /**
+ * 以服务端的成品版本删除，并等待操作完成再清理详情。
+ * 确认弹窗使用可聚焦的组件，让键盘用户能取消或确认。
+ * 对话框文字同时解释复习、原文和宫殿三个可见的影响。
+ * 有未保存改动时先请用户保存或撤销，避免误丢正在编辑的内容。
+ * 删除成功后主动清掉地址中的卡片 ID，以免刷新时重新访问旧详情。
+ * 搜索末页只剩本卡时允许回到上一页。
+ * 如果列表更新失败，界面仍保留已删除的提示，且旧记录不会重新出现。
+ */
+async function removeCard() {
+  const card = selected.value
+  if (!card) return
+  if (dirty.value) throw new Error('请先保存或撤销编辑，再删除知识卡。')
+  /**
+   * 对话框通过纯文本显示标题，即使标题包含尖括号也只是文字。
+   * 不允许点击遮罩触发操作，关闭按钮和 Escape 均按取消处理。
+   * 取消仅关闭提示框，详情和地址仍停留在同一张卡。
+   * 使用页面动作锁覆盖确认和提交，避免同一窗口弹出多个对话框。
+   */
+  const confirmed = await ElMessageBox.confirm(
+    '删除后，卡片将从卡库和复习中移除。原文和已完成的学习记录会保留，宫殿摆件将解除关联。删除后无法在卡库恢复。',
+    `删除「${card.title}」？`,
+    { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
+      customClass: 'card-delete-dialog', confirmButtonClass: 'card-delete-confirm',
+      autofocus: false, closeOnClickModal: false },
+  ).then(() => true, () => false)
+  if (!confirmed) return
+
+  // 将刚确认的版本原样提交，拒绝删除其他窗口刚更新的内容。
+  const version = new URLSearchParams({ version: card.version })
+  await api<void>(`cards/${card.id}?${version}`, 'DELETE')
+  /**
+   * 删除成功后不再持有这张卡的编辑副本。
+   * 历史和 AI 组件随详情一起卸载。
+   * 立即从当前列表剔除并显示结果。
+   * 刷新筛选时服务端可能因另一窗口编辑而返回不同的分页。
+   */
+  selected.value = undefined
+  content.value = undefined
+  cards.value = { ...cards.value, items: cards.value.items.filter((item) => item.id !== card.id) }
+  message.value = '知识卡已删除。'
+  await router.replace({ name: 'library', query: { ...route.query, card: undefined } })
+  // 上一页仍按当前搜索和筛选条件读取，不把删除动作变成重置搜索。
+  // 第一页为空时继续读取第一页，显示当前筛选的空态。
+  // 页面仍有卡片时保留原页，方便连续整理同一批资料。
+  // 统一的请求错误提示会说明列表是否重新读取失败。
+  await load(cards.value.items.length ? cards.value.page : Math.max(1, cards.value.page - 1))
+}
+
+/**
  * 直开地址仍不能跳过服务端鉴权，
  * ID 仅用于精确查询。
  *
@@ -201,17 +369,20 @@ async function archive() {
  */
 onMounted(() => run(async () => {
   await load()
-  if (typeof route.query.card === 'string') await open(route.query.card)
+  if (typeof route.query.card === 'string') {
+    await open(route.query.card)
+    await focusDetail()
+  }
 }))
 </script>
 
 <template>
-  <section class="business-view">
-    <header class="view-heading"><h1>知识卡库</h1><RouterLink :to="{ name: 'inbox' }">收集新知识</RouterLink></header>
+  <section class="business-view library-view">
+    <header class="view-heading"><h1>知识卡库</h1><RouterLink class="view-action" :to="{ name: 'inbox' }">收集新知识</RouterLink></header>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
-    <div class="business-columns">
-      <section class="panel">
+    <div class="business-columns" :class="{ 'knowledge-selected': !!selected }">
+      <section ref="libraryList" class="panel knowledge-list-panel" tabindex="-1">
         <!--
           按类型和归档筛选保持彼此独立。
           列表展示的短标题不是完整卡片内容。
@@ -230,14 +401,22 @@ onMounted(() => run(async () => {
         <p v-if="!cards.items.length" class="muted">没有符合条件的知识卡。</p>
         <!--
           每条卡由稳定 ID 作为列表 key。
-          列表行只预览名称和类型。
-          较长标题可在窄屏换行。
+          列表行只预览标题、类型和用户分类。
+          较长标题和分类可在窄屏换行。
           选择时才请求实际答案和排期。
+          使用按钮保留回车和空格选择的行为。
+          选中态由详情 ID 决定，搜索不会隐式选卡。
+          类型色调辅助浏览，中文类型仍是主要识别信息。
         -->
-        <ul class="record-list">
+        <ul class="record-list knowledge-list">
           <li v-for="card in cards.items" :key="card.id">
-            <button :disabled="pending || uploading" :aria-pressed="selected?.id === card.id" @click="select(card.id)">
-              <strong>{{ card.title }}</strong><small>{{ memoryTypes[card.memoryType] }}</small>
+            <button :data-card-id="card.id" :disabled="pending || uploading" :aria-pressed="selected?.id === card.id" @click="select(card.id)">
+              <!-- 分类与类型各自显示，长分类允许随可用宽度换行。 -->
+              <span class="knowledge-card-title">{{ card.title }}</span>
+              <span class="knowledge-card-meta">
+                <small class="knowledge-type" :data-type="card.memoryType">{{ memoryTypes[card.memoryType] }}</small>
+                <small v-if="card.category" class="knowledge-category">{{ card.category }}</small>
+              </span>
             </button>
           </li>
         </ul>
@@ -248,12 +427,24 @@ onMounted(() => run(async () => {
         </div>
       </section>
       <!-- 成品详情直接显示数据库排期；表单动作仅依赖这里持有的版本。 -->
-      <section v-if="selected && content" class="panel">
-        <div class="action-row">
-          <h2>知识卡详情</h2>
-          <RouterLink v-if="!selected.archived" :to="{ name: 'review', query: { card: selected.id } }">单卡训练</RouterLink>
+      <section v-if="selected && content" class="panel knowledge-detail-panel">
+        <!--
+          移动端把关闭详情放在首屏，筛选仍由后方列表持有。
+          桌面可以直接换卡，移动端先明确返回。
+          返回时仍通过未保存检查，避免误触丢失输入。
+          标题接受程序聚焦但不进入普通 Tab 顺序。
+          清除卡片后列表显示原搜索结果。
+        -->
+        <button class="mobile-library-back" type="button" :disabled="pending" @click="backToList">返回卡库</button>
+        <div class="action-row knowledge-detail-heading">
+          <h2 ref="detailHeading" tabindex="-1">知识卡详情</h2>
+          <RouterLink v-if="!selected.archived" class="view-action" :to="{ name: 'review', query: { card: selected.id } }">单卡训练</RouterLink>
         </div>
-        <p class="muted">下次到期 {{ new Date(selected.dueAt).toLocaleString('zh-CN') }} · {{ selected.archived ? '已归档' : '使用中' }}</p>
+        <!-- 归档后保留排期；状态单独显示以免与到期日期混淆。 -->
+        <p class="knowledge-schedule">
+          <span class="knowledge-state">{{ selected.archived ? '已归档' : '使用中' }}</span>
+          <span>下次到期 {{ new Date(selected.dueAt).toLocaleString('zh-CN') }}</span>
+        </p>
         <!--
           成品卡原文与源笔记分开维护。
           图片上传入口和草稿沿用同一套字段。
@@ -261,6 +452,42 @@ onMounted(() => run(async () => {
           归档按钮与主保存按钮各自提交。
           内容未保存时允许先撤销。
         -->
+        <section v-if="latest" class="card-conflict" aria-labelledby="card-conflict-title">
+          <h3 id="card-conflict-title">这张卡在其他窗口有更新</h3>
+          <p>对照差异后选择。保留我的改动会把你改过的字段放到最新版本上，保存前还能检查。</p>
+          <!--
+            比较仅列出一方发生变化的字段，避免大表单重复展示整页。
+            默认展开这些差异，较长正文也可逐项收起。
+            文本字段使用插值并保留原有换行。
+            素材预览复用认证资源接口和当前部署前缀。
+            一方清空素材时仍显示空值，以便识别解绑操作。
+            因图像回写等原因冲突时，也可以仅出现素材字段。
+            对照期间停用表单，动作聚焦于选择合并策略。
+            合并只改本地编辑，沿用下方主按钮提交真实版本。
+          -->
+          <details v-for="row in comparison" :key="row.field" open>
+            <summary>{{ row.label }}</summary>
+            <dl>
+              <!--
+                图片也参与冲突判断，展示实际缩略图便于识别。
+                两列采用同一格式化规则，空值不会显示为 UUID。
+                仅在双方有任意变化时显示这行。
+                手机按本地、最新版本的顺序纵向排列。
+              -->
+              <div v-for="side in [{ label: '我的编辑', value: row.mine }, { label: '最新版本', value: row.remote }]" :key="side.label">
+                <dt>{{ side.label }}</dt>
+                <dd v-if="row.field === 'visualAssetId' && typeof side.value === 'string' && side.value">
+                  <img :src="apiUrl(`assets/${side.value}/content`).href" :alt="`${side.label}的联想图`" />
+                </dd>
+                <dd v-else>{{ describeField(row.field, side.value) }}</dd>
+              </div>
+            </dl>
+          </details>
+          <div class="action-row">
+            <button type="button" @click="resolveConflict(false)">放弃我的改动并载入最新版本</button>
+            <button class="primary" type="button" @click="resolveConflict(true)">保留我的改动</button>
+          </div>
+        </section>
         <form class="editor" @submit.prevent="run(save)">
           <!--
             提交期间表单不可编辑。
@@ -268,7 +495,7 @@ onMounted(() => run(async () => {
             撤销只重建本地编辑副本，不写数据库。
             归档只针对已保存内容。
           -->
-          <fieldset :disabled="pending">
+          <fieldset :disabled="pending || !!latest">
             <label>卡片原始内容<textarea v-model="original" required maxlength="20000" rows="4" /></label>
             <ContentFields v-model="content" v-model:uploading="uploading" required-text />
             <label class="check"><input v-model="allowAi" type="checkbox" />允许日后手动发起 AI 加工</label>
@@ -282,11 +509,21 @@ onMounted(() => run(async () => {
         </form>
         <!-- 卡片图形变更和普通编辑分别比较同一个持久版本。 -->
         <AiPanel v-if="!selected.archived" target="CARD" :id="selected.id" :version="selected.version"
-          :allowed="selected.allowAi" :image-id="selected.visualAssetId" :dirty="Boolean(dirty || uploading || pending)"
+          :allowed="selected.allowAi" :image-id="selected.visualAssetId" :dirty="Boolean(dirty || uploading || pending || latest)"
           @open-result="run(() => open(selected!.id))" />
         <CardHistory :key="selected.id" :id="selected.id" />
+        <!--
+          删除单独放在详情底部，和常用保存、归档动作分开。
+          归档卡也可以从这里删除。
+          上传完成前禁止删除，避免留下正在提交的资源引用。
+          确认后发出独立请求，不触发编辑表单提交。
+          当前编辑有未保存内容时仍显示入口，以便提供明确的处理提示。
+        -->
+        <div class="knowledge-delete">
+          <button class="danger" type="button" :disabled="pending || uploading || !!latest" @click="run(removeCard)">删除知识卡</button>
+        </div>
       </section>
-      <section v-else class="panel"><p class="muted">选择一张卡查看原文、答案和联想。</p></section>
+      <section v-else class="panel knowledge-placeholder"><p class="muted">选择一张卡查看原文、答案和联想。</p></section>
     </div>
   </section>
 </template>

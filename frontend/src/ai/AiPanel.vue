@@ -51,7 +51,10 @@ const { pending, error, message, run } = useAction()
  * 显示一小组近期任务足以找回当前工作。
  */
 const jobs = ref<Job[]>([])
-const available = ref(false)
+// 查询尚未结束时保留独立状态，避免把加载中误显示成配置故障。
+type AvailabilityReason = 'READY' | 'SETTINGS_DISABLED' | 'SERVER_NOT_CONFIGURED'
+const capability = ref<AvailabilityReason>()
+const available = computed(() => capability.value === 'READY')
 /**
  * 该开关只对新提交的分析生效。
  * 不会修改已经排队的其他任务。
@@ -155,24 +158,33 @@ function schedule(ticket = generation) {
  * 能力暂不可读时保持手工处理有效。
  * 挂载时就能恢复在另一个标签发起的任务。
  * 终态不需要再持续请求。
+ * 近期任务读取异常不改变已知的配置状态。
+ * 单卡 AI 授权与全局开关各自有明确文案。
  */
 watch(() => `${props.target}:${props.id}`, async () => {
   const ticket = ++generation
   if (timer) clearTimeout(timer)
   jobs.value = []
-  available.value = false
+  capability.value = undefined
   error.value = ''
   message.value = ''
   sourceVisible.value = false
   requested = undefined
-  try {
-    const [capability] = await Promise.all([api<{ available: boolean }>('ai/status'), update(ticket)])
-    if (ticket !== generation) return
-    available.value = capability.available
-    schedule(ticket)
-  } catch {
-    if (ticket === generation) error.value = '无法读取任务状态。'
+  // 能力和近期任务各自返回，单一请求失败时仍展示已得到的信息。
+  /**
+   * 服务能力来自独立检查，和已有任务执行状态无关。
+   * 设置关闭时仍能查看或取消已有任务。
+   * 旧查询返回前如果宿主已换目标，就丢弃旧回包。
+   */
+  const [status, recent] = await Promise.allSettled([
+    api<{ reason: AvailabilityReason }>('ai/status'), update(ticket),
+  ])
+  if (ticket !== generation) return
+  if (status.status === 'fulfilled') capability.value = status.value.reason
+  if (status.status === 'rejected' || recent.status === 'rejected') {
+    error.value = status.status === 'rejected' ? '无法读取 AI 设置，请刷新页面重试。' : '无法读取近期 AI 任务。'
   }
+  schedule(ticket)
 }, { immediate: true })
 /**
  * 组件卸载只清除本机轮询。
@@ -278,11 +290,20 @@ async function saveSource() {
     <header class="ai-panel-heading">
       <div>
         <h3>{{ visual ? '联想图工具' : 'DeepSeek 加工' }}</h3>
-        <p v-if="!available">AI 当前不可用，仍可手工处理。</p>
+        <!--
+          服务端未配置时保留手工入口。
+          全局偏好关闭才展示可操作的设置页链接。
+          模型拒绝或暂时失败从具体任务读取。
+          单条授权仍取自宿主已经保存的表单。
+        -->
+        <p v-if="capability === 'SERVER_NOT_CONFIGURED'">服务端尚未配置 AI，可以继续手工加工。</p>
+        <p v-else-if="capability === 'SETTINGS_DISABLED'">全局 AI 开关已关闭。<RouterLink :to="{ name: 'settings' }">打开设置</RouterLink></p>
+        <p v-else-if="!capability">{{ error ? '可以继续手工加工。' : '正在读取 AI 状态…' }}</p>
         <p v-else-if="!allowed">当前内容禁止发送给 AI。</p>
         <p v-else>仅在你主动提交后发送已保存的内容。</p>
       </div>
-      <span v-if="available && allowed" class="ai-tag">可用</span>
+      <!-- 这里表示可发起任务，任务列表另行报告模型是否成功返回。 -->
+      <span v-if="available && allowed" class="ai-tag">可以提交</span>
     </header>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>

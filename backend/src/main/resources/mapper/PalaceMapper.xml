@@ -44,7 +44,7 @@
         WHERE palace_object.owner_id=EXCLUDED.owner_id AND palace_object.scene_id=EXCLUDED.scene_id
     </insert>
     <select id="hasCard" resultType="boolean">
-        SELECT EXISTS(SELECT 1 FROM knowledge_card WHERE owner_id=#{owner} AND id=#{card})
+        SELECT EXISTS(SELECT 1 FROM knowledge_card WHERE owner_id=#{owner} AND id=#{card} AND deleted_at IS NULL)
     </select>
     <insert id="stage">
         INSERT INTO import_job(id,owner_id,kind,status,content_hash,staging_key,report,target_revision,expires_at)

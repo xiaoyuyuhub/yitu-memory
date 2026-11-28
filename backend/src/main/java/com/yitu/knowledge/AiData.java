@@ -48,6 +48,18 @@ final class AiData {
             Status status, long version, String snapshot, String hash, String model,
             int attempt, int cycle, UUID lease, UUID resultDraft, UUID resultAsset,
             String error, String message, OffsetDateTime updatedAt) {}
+    /**
+     * 配置和用户偏好分别解释给页面。
+     * 配置就绪只表示可以尝试，实时调用结果由任务报告。
+     */
+    enum AvailabilityReason { READY, SETTINGS_DISABLED, SERVER_NOT_CONFIGURED }
+
+    /**
+     * 保留布尔字段兼容现有调用方。
+     * 原因只暴露状态，不返回密钥、服务地址或提供商原始异常。
+     */
+    record Availability(boolean available, AvailabilityReason reason) {}
+
     /** API 只公开进度及用户能打开的资源标识。 */
     record View(UUID id, Kind kind, Status status, int attempt, UUID resultDraftId, UUID resultAssetId,
             String errorCode, String message, OffsetDateTime updatedAt) {}

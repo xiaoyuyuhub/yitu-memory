@@ -83,6 +83,15 @@ class KnowledgeService {
      */
     @Transactional
     Note create(UUID owner, UUID key, NoteWrite input) {
+        // 普通收集继续沿用既有摘要，兼容已经落盘的幂等凭据。
+        return create(owner, key, input, fingerprint(input, ""));
+    }
+
+    /**
+     * 两种收集命令复用原子创建和旧凭据检查。
+     * 摘要由上层提供，以明确区分独立采集和原文重新加工。
+     */
+    private Note create(UUID owner, UUID key, NoteWrite input, String hash) {
         /**
          * 这条命令允许使用同一个键安全恢复。
          * 唯一约束按用户隔离，防止两条并行插入。
@@ -93,7 +102,6 @@ class KnowledgeService {
          * 这里不会把被删除的记录重新插入数据库。
          */
         UUID id = UUID.randomUUID();
-        String hash = fingerprint(input);
         if (mapper.createNote(owner, id, key, hash, input) == 0) {
             CreateReceipt receipt = mapper.receipt(owner, key);
             if (!hash.equals(receipt.createHash())) throw Api.conflict("保存请求键已被不同内容使用");
@@ -146,6 +154,36 @@ class KnowledgeService {
         mapper.createDraft(owner, note, type);
         mapper.setNoteStatus(owner, id, NoteStatus.REVIEW_READY);
         return mapper.draftForNote(owner, id);
+    }
+
+    /**
+     * 只有原卡确实删除后才开放重新加工。
+     * 新原文使用新主键，保留旧卡、确认凭据和历史的原有归属。
+     * 当次动作绑定原文和命令键，超时重试只恢复第一次创建的副本。
+     * 复制原文和创建草稿在同一个事务内完成。
+     * 用户继续填写新问答，新成品入库时才从全新排期开始。
+     * 即便原文允许 AI，这个动作也只使用人工稿入口。
+     */
+    @Transactional
+    Note rework(UUID owner, UUID sourceId, UUID key) {
+        /**
+         * 与删卡和训练命令共享用户锁，等待删除事务提交后再读取原文和原卡。
+         * 已入库源文的写操作统一拒绝，因此复制字段在这里保持稳定。
+         * 已经归档的成品仍有可见卡片 ID，会被下面的状态检查拦截。
+         */
+        settings.lock(owner);
+        Note source = visible(mapper.note(owner, sourceId));
+        // 未入库原文继续用普通加工；归档卡仍可在原卡详情恢复或编辑。
+        if (source.status() != NoteStatus.CONVERTED || mapper.cardForNote(owner, sourceId) != null) {
+            throw Api.conflict("请处理当前原文或打开原知识卡");
+        }
+        NoteWrite copy = new NoteWrite(source.title(), source.original(), source.category(),
+                source.requestedType(), source.allowAi(), null);
+        // 对命令来源做哈希，保持与普通收集一样的存储长度。
+        Note result = create(owner, key, copy, fingerprint(copy, "rework:" + sourceId));
+        // 重放可能发生在用户已经处理完副本之后，此时只返回现存结果。
+        if (result.status() == NoteStatus.INBOX) openDraft(owner, result.id());
+        return visible(mapper.note(owner, result.id()));
     }
 
     /**
@@ -247,6 +285,8 @@ class KnowledgeService {
      * 可查询已归档卡片。
      */
     KnowledgeData.Card card(UUID owner, UUID id) {
+        // 确认命令的历史凭据还在，但原成品删除后重放也应返回不可见。
+        if (id == null) throw Api.missing();
         return required(mapper.card(owner, id));
     }
 
@@ -275,6 +315,22 @@ class KnowledgeService {
         if (mapper.updateCard(owner, id, input) == 0) throw Api.conflict("知识卡已更新，请重新加载");
         if (input.resetSchedule()) resetSchedule(owner, id);
         return card(owner, id);
+    }
+
+    /**
+     * 从卡库移除成品，保留已经发生的学习历史及原文。
+     * 先取得与训练、AI 回写和宫殿写入共用的用户锁，
+     * 旧题会失效，处理中任务也不能再为该卡发布结果。
+     * 比对用户确认时的成品版本，避免删除另一窗口刚保存的数据。
+     * 摆件仅解除引用，只有关联发生变化时才推进场景版本。
+     * 两个动作在一次提交中生效，避免界面看到已删卡片的悬空关联。
+     */
+    @Transactional
+    void deleteCard(UUID owner, UUID id, String version) {
+        settings.lock(owner);
+        requireVersion(card(owner, id).version(), version);
+        mapper.deleteCard(owner, id);
+        mapper.detachPalaceCard(owner, id);
     }
 
     /**
@@ -402,9 +458,11 @@ class KnowledgeService {
      * 摘要并不承担身份验证，
      * 身份范围依然由当前账号决定。
      */
-    private static String fingerprint(NoteWrite input) {
+    private static String fingerprint(NoteWrite input, String scope) {
         try {
             var sha = MessageDigest.getInstance("SHA-256");
+            // 非空命令范围以额外字段参与摘要，原有创建凭据字节保持一致。
+            sha.update(scope.getBytes(StandardCharsets.UTF_8));
             for (String field : List.of(input.title(), input.original(), Objects.toString(input.category(), ""),
                     input.requestedType().name(), input.allowAi().toString())) {
                 sha.update((field.length() + ":").getBytes(StandardCharsets.UTF_8));

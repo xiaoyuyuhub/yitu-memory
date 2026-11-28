@@ -3,6 +3,8 @@ import { createPinia } from 'pinia'
 import { RouterView } from 'vue-router'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/input/style/css'
+// 按需加载删除确认框样式，复用 Element Plus 的焦点与键盘处理。
+import 'element-plus/es/components/message-box/style/css'
 import './style.css'
 import { router } from './router'
 

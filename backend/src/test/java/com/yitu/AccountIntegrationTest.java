@@ -348,6 +348,129 @@ class AccountIntegrationTest {
         assertThat(finished.path("progress").path("skipped").asInt()).isEqualTo(1);
     }
 
+    @Test
+    void deletingKnowledgeCardsHidesBothScopesAndInvalidatesTrainingAndPalaceLinks() throws Exception {
+        var browser = loggedIn();
+        var token = csrf(browser);
+        String title = "删除验证活跃卡";
+        var card = trainingCard(browser, token, title);
+        String id = card.path("id").asText();
+        String cardPath = "cards/" + id;
+        String deletion = cardPath + "?version=" + card.path("version").asText();
+        var scene = data(business(browser, token, "GET", "palace/scene", null, null), 200);
+        var objects = (tools.jackson.databind.node.ArrayNode) scene.path("objects").deepCopy();
+        ((tools.jackson.databind.node.ObjectNode) objects.get(0)).put("knowledgeCardId", id);
+        var linked = data(business(browser, token, "PUT", "palace/scene",
+                palaceSave(scene.path("revision").asText(), objects), null), 200);
+        var session = data(business(browser, token, "POST", "training/sessions", """
+                {"mode":"SINGLE","limit":1,"cardId":"%s"}
+                """.formatted(id), UUID.randomUUID()), 200);
+        String item = trainingItemPath(session);
+        var shown = data(business(browser, token, "POST", item + "/reveal",
+                version(session.path("current").path("version").asText()), null), 200);
+
+        // 将已揭晓的单卡移到队尾，再读时仍保留答案且禁止改写最初的回忆。
+        shown = data(business(browser, token, "POST", item + "/skip",
+                version(shown.path("current").path("version").asText()), null), 200);
+        assertThat(shown.path("current").path("reveal").path("answer").asText()).isEqualTo("测试参考答案");
+        assertThat(business(browser, token, "PUT", item + "/recall",
+                "{\"version\":\"%s\",\"text\":\"试图重写\"}".formatted(shown.path("current").path("version").asText()),
+                null).statusCode()).isEqualTo(409);
+        String reworkPath = "notes/" + card.path("sourceNoteId").asText() + "/rework";
+        assertThat(business(browser, token, "POST", reworkPath, null, UUID.randomUUID()).statusCode()).isEqualTo(409);
+
+        assertThat(business(browser, new Csrf(token.header(), "invalid"), "DELETE", deletion, null, null).statusCode()).isEqualTo(403);
+        assertThat(business(browser, token, "DELETE", cardPath + "?version=0", null, null).statusCode()).isEqualTo(409);
+        assertThat(business(browser, token, "GET", cardPath, null, null).statusCode()).isEqualTo(200);
+        try (var threads = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var a = threads.submit(() -> business(browser, token, "DELETE", deletion, null, null));
+            var b = threads.submit(() -> business(browser, token, "DELETE", deletion, null, null));
+            assertThat(java.util.List.of(a.get().statusCode(), b.get().statusCode())).containsExactlyInAnyOrder(204, 404);
+        }
+        assertThat(business(browser, token, "GET", cardPath, null, null).statusCode()).isEqualTo(404);
+        assertThat(business(browser, token, "GET", cardPath + "/reviews", null, null).statusCode()).isEqualTo(404);
+        var note = data(business(browser, token, "GET", "notes/" + card.path("sourceNoteId").asText(), null, null), 200);
+        assertThat(note.path("note").path("status").asText()).isEqualTo("CONVERTED");
+        assertThat(note.path("cardId").isNull()).isTrue();
+
+        var unlinked = data(business(browser, token, "GET", "palace/scene", null, null), 200);
+        assertThat(unlinked.path("revision").asLong()).isEqualTo(linked.path("revision").asLong() + 1);
+        assertThat(unlinked.path("objects")).isEqualTo(scene.path("objects"));
+        assertThat(business(browser, token, "PUT", "palace/scene",
+                palaceSave(linked.path("revision").asText(), objects), null).statusCode()).isEqualTo(409);
+        assertThat(business(browser, token, "PUT", "palace/scene",
+                palaceSave(unlinked.path("revision").asText(), objects), null).statusCode()).isEqualTo(400);
+
+        assertThat(business(browser, token, "POST", item + "/grade", gradeInput(shown.path("current"), "GOOD"),
+                UUID.randomUUID()).statusCode()).isEqualTo(409);
+        var stale = data(business(browser, token, "GET", "training/sessions/active", null, null), 200).path("current");
+        assertThat(stale.path("stale").asBoolean()).isTrue();
+        assertThat(stale.path("question").isNull()).isTrue();
+        assertThat(stale.path("reveal").isNull()).isTrue();
+        data(business(browser, token, "POST", item + "/skip", version(stale.path("version").asText()), null), 200);
+
+        UUID copyKey = UUID.randomUUID();
+        var copied = data(business(browser, token, "POST", reworkPath, null, copyKey), 201);
+        String copyId = copied.path("id").asText();
+        assertThat(copyId).isNotEqualTo(card.path("sourceNoteId").asText());
+        assertThat(copied.path("original").asText()).isEqualTo(note.path("note").path("original").asText());
+        assertThat(copied.path("status").asText()).isEqualTo("REVIEW_READY");
+        var copiedDetail = data(business(browser, token, "GET", "notes/" + copyId, null, null), 200);
+        assertThat(copiedDetail.path("cardId").isNull()).isTrue();
+        assertThat(copiedDetail.path("draft").path("answer").asText()).isEmpty();
+        assertThat(data(business(browser, token, "POST", reworkPath, null, copyKey), 201)).isEqualTo(copied);
+
+        String archivedTitle = "删除验证归档卡";
+        var archivedCard = trainingCard(browser, token, archivedTitle);
+        String archivedPath = "cards/" + archivedCard.path("id").asText();
+        var archived = data(business(browser, token, "PUT", archivedPath + "/archive",
+                "{\"archived\":true,\"version\":\"%s\"}".formatted(archivedCard.path("version").asText()), null), 200);
+        assertThat(business(browser, token, "DELETE", archivedPath + "?version=" + archived.path("version").asText(),
+                null, null).statusCode()).isEqualTo(204);
+        for (boolean archivedFilter : new boolean[]{false, true}) {
+            for (String query : java.util.List.of(title, archivedTitle)) {
+                var results = data(business(browser, token, "GET",
+                        "cards?archived=" + archivedFilter + "&q=" + java.net.URLEncoder.encode(query, StandardCharsets.UTF_8),
+                        null, null), 200);
+                assertThat(results.path("items").size()).isZero();
+            }
+        }
+    }
+
+    @Test
+    void smartPrioritizesDueLearningStepsAndMixWaitsForTheirDueTime() throws Exception {
+        var browser = loggedIn();
+        var token = csrf(browser);
+        var db = JdbcClient.create(dataSource);
+        var before = data(business(browser, token, "GET", "training/plan", null, null), 200);
+        var waiting = trainingCard(browser, token, "尚未到期的学习步骤");
+        var due = trainingCard(browser, token, "已经到期的学习步骤");
+        var mature = trainingCard(browser, token, "已过期的长期卡");
+        // 只布置选卡需要的关系字段，实际调度计算由固定时钟测试覆盖。
+        String scenario = "UPDATE card_schedule SET state=?, due_at=now()+CAST(? AS interval), stability=?, "
+                + "last_review_at=now()-interval '30 days' WHERE card_id=?";
+        db.sql(scenario).params("LEARNING", "1 hour", 1, UUID.fromString(waiting.path("id").asText())).update();
+        db.sql(scenario).params("RELEARNING", "-10 days", 1, UUID.fromString(due.path("id").asText())).update();
+        db.sql(scenario).params("REVIEW", "-40 days", .01, UUID.fromString(mature.path("id").asText())).update();
+        try {
+            var plan = data(business(browser, token, "GET", "training/plan", null, null), 200);
+            assertThat(plan.path("learned").asInt()).isEqualTo(before.path("learned").asInt() + 3);
+            assertThat(plan.path("mixEligible").asInt()).isEqualTo(before.path("mixEligible").asInt() + 2);
+            var session = data(business(browser, token, "POST", "training/sessions", """
+                    {"mode":"SMART","limit":1}
+                    """, UUID.randomUUID()), 200);
+            assertThat(session.path("current").path("cardId").asText()).isEqualTo(due.path("id").asText());
+            data(business(browser, token, "POST", "training/sessions/" + session.path("id").asText() + "/end",
+                    null, null), 200);
+        } finally {
+            // 隔离同一测试类中使用卡库的其他回归场景。
+            for (var card : java.util.List.of(waiting, due, mature)) {
+                db.sql("UPDATE knowledge_card SET archived=true WHERE id=?")
+                        .param(UUID.fromString(card.path("id").asText())).update();
+            }
+        }
+    }
+
     private JsonNode trainingCard(HttpClient browser, Csrf token, String title) throws Exception {
         var note = data(business(browser, token, "POST", "notes", """
                 {"title":"%s","original":"测试原文","requestedType":"CONCEPT","allowAi":false}

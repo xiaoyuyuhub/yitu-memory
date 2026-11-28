@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, apiUrl, commandKey } from '../api/business'
 import { useAction } from '../common/useAction'
-import { modes, ratings, statuses } from '../review/types'
+import { modeGuidance, modes, ratingGuidance, ratings, statuses, unavailableTraining } from '../review/types'
 import type { Mode, Plan, Rating, Session } from '../review/types'
 
 /**
@@ -34,6 +34,13 @@ const plan = ref<Plan>()
 const session = ref<Session | null>(null)
 const mode = ref<Exclude<Mode, 'SINGLE'>>('SMART')
 const limit = ref(8)
+/**
+ * 预览使用真实目标库存和剩余额度。
+ * 单卡是否达到新卡限制，由服务端按这张卡的状态判断。
+ * 批量训练没有候选时直接提示可操作的去向，避免空队列请求。
+ */
+// 用服务端计算的候选和额度指导表单，不从卡片列表猜测算法结果。
+const noTraining = computed(() => unavailableTraining(plan.value, mode.value, !!cardId.value))
 /**
  * 输入内容与服务器快照分开存放。
  * 用户写字时不能改变题目版本。
@@ -228,7 +235,14 @@ async function grade(rating: Rating) {
   }
   const signature = `${current.value.id}/${current.value.version}/${rating}`
   if (lastGrade?.input !== signature) lastGrade = { input: signature, key: commandKey() }
-  await api(target('grade'), 'POST', { rating, version: current.value.version }, lastGrade.key)
+  // 评分收据先于后续会话刷新返回，提示真正提交成功的时间。
+  // 如果后续读取失败，仍让用户知道评分已写入并保留同一重试键。
+  const result = await api<{ nextDueAt: string }>(target('grade'), 'POST',
+    { rating, version: current.value.version }, lastGrade.key)
+  // 使用当前设备的本地时间格式展示服务端安排的准确时点。
+  const due = new Date(result.nextDueAt).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+  // 说明单张卡的下次到期时间，即使本轮还有其他待答题也不混淆。
+  message.value = `评分已保存。这张卡将在 ${due} 到期复习。`
   const refreshed = await api<Session>(`training/sessions/${session.value.id}`)
   apply(refreshed)
   lastGrade = undefined
@@ -288,7 +302,10 @@ onMounted(() => run(load))
     <!-- 预览显示真实份额。活动与完成视图不向用户重新创建同一队列。 -->
     <!--
       预览卡片单独展示额度和候选数。
-      已学到期指曾经评分的卡片。
+      已学到期指曾经评分且已经超过复习时间的卡片。
+      显示的可学新卡同时受库存、新卡限额和总剩余次数约束。
+      若另一个窗口完成训练，这些数值可以通过刷新会话更新。
+      提交评分后也从同一计划接口重新读取额度。
       尚未学习的卡使用自己的额度。
       关闭页面不会假装已经训练。
       进行中仍显示实际已经消耗多少。
@@ -297,7 +314,7 @@ onMounted(() => run(load))
     -->
     <section v-if="plan" class="panel review-plan">
       <p>今日已训练 {{ plan.graded }} / {{ plan.dailyLimit }} 次 · 新知识 {{ plan.fresh }} / {{ plan.newLimit }}</p>
-      <p>已学到期 {{ plan.due }} 张 · 可选新卡 {{ plan.newCards }} 张 · 今日剩余 {{ plan.remaining }} 次</p>
+      <p>已学到期 {{ plan.due }} 张 · 今日可学新卡 {{ Math.min(plan.newCards, plan.remainingNew, plan.remaining) }} 张 · 今日剩余 {{ plan.remaining }} 次</p>
     </section>
     <!--
       首次访问先查是否已有活动会话。
@@ -307,6 +324,8 @@ onMounted(() => run(load))
       单卡入口将张数固定在一。
       是否还有剩余额度来自服务端。
       切换模式不会自己更改队列。
+      模式旁的简短说明用于判断当下应该选哪一项。
+      如果新卡库存仍在但不可学习，提示区显示额度已用完。
     -->
     <section v-if="!session" class="panel review-panel">
       <h2>{{ cardId ? '单卡训练' : '本次训练设置' }}</h2>
@@ -318,11 +337,21 @@ onMounted(() => run(load))
               <option value="DUE">{{ modes.DUE }}</option>
               <option value="MIX">{{ modes.MIX }}</option>
             </select></label>
+            <p class="view-description">{{ modeGuidance[mode] }}</p>
             <label>本次张数<select v-model.number="limit">
               <option v-for="size in [5, 8, 12, 20]" :key="size" :value="size">{{ size }} 张</option>
             </select></label>
           </template>
-          <button type="submit" class="primary" :disabled="!plan || plan.remaining === 0">开始训练</button>
+          <!--
+            没有可开始的模式时说明能做的下一步。
+            只有当前无法选到智能训练成员时才出现收集入口。
+            加载计划失败时继续保留现有错误反馈和刷新入口。
+            单卡入口的具体资格由后端按卡片状态校验。
+          -->
+          <p v-if="noTraining" class="next-step">{{ noTraining }}
+            <RouterLink v-if="mode === 'SMART' && plan?.remaining && plan.newCards === 0 && !cardId" :to="{ name: 'inbox' }">收集知识</RouterLink>
+          </p>
+          <button type="submit" class="primary" :disabled="!plan || !!noTraining">开始训练</button>
         </fieldset>
       </form>
     </section>
@@ -348,10 +377,11 @@ onMounted(() => run(load))
         旧题提示给出跳过或结束两条路径。
       -->
       <div v-if="active && current" class="review-question">
-        <p v-if="current.stale" role="status">这张卡已更新或归档，请跳过该题或结束本次训练。</p>
+        <p v-if="current.stale" role="status">这张卡已更新、归档或删除，请跳过该题或结束本次训练。</p>
         <template v-else>
           <p v-if="current.category" class="muted">{{ current.category }}</p>
           <h3>{{ current.question }}</h3>
+          <p v-if="!current.reveal" class="view-description">先试着自己回答，可以只在脑中回忆。</p>
           <label v-if="!current.reveal">我的回忆<textarea v-model="recall" rows="3" maxlength="8000" :disabled="pending" /></label>
           <p v-else-if="current.recall" class="review-text">我的回忆 · {{ current.recall }}</p>
           <!--
@@ -392,6 +422,14 @@ onMounted(() => run(load))
             </div>
             <h4>给自己的回忆评分</h4>
             <!--
+              使用提示不影响提交等级，但该题会从独立回忆统计分母中排除。
+              评分前继续保留参考答案，方便对照揭晓前的实际回忆。
+              说明文字通过描述属性补充按钮，旧自动化仍可按等级名访问。
+              用户自行打分，空回忆文本也可以完成脑内练习。
+            -->
+            <p class="view-description">按揭晓前的回忆打分，系统会据此安排下一次复习。</p>
+            <p v-if="current.hintUsed" class="view-description">这次使用了提示，评分仍会更新排期。</p>
+            <!--
               同屏安排四个等级便于比较。
               手机保持两行两列，避免小触控区。
               评分按钮在当前请求进行时停用。
@@ -400,7 +438,10 @@ onMounted(() => run(load))
               评分成功后从会话接口取得下一题。
             -->
             <div class="rating-grid">
-              <button v-for="(label, value) in ratings" :key="value" :disabled="pending" @click="run(() => grade(value))">{{ label }}</button>
+              <button v-for="(label, value) in ratings" :key="value" :aria-label="label" :aria-describedby="'rating-' + value"
+                :disabled="pending" @click="run(() => grade(value))">
+                {{ label }}<small :id="'rating-' + value">{{ ratingGuidance[value] }}</small>
+              </button>
             </div>
           </div>
         </template>

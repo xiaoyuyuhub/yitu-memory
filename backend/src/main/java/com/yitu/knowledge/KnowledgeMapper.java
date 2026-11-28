@@ -151,6 +151,18 @@ interface KnowledgeMapper {
     int archiveCard(@Param("owner") UUID owner, @Param("id") UUID id, @Param("input") Archive input);
 
     /**
+     * 在用户锁保护下写入删除时间并停用卡片。
+     * 保留训练和原文凭据仍使用的卡片主键。
+     */
+    void deleteCard(@Param("owner") UUID owner, @Param("id") UUID id);
+
+    /**
+     * 清除宫殿中的该卡引用，并随实际关联变更推进场景版本。
+     * 旧场景草稿因此无法悄悄恢复被移除的引用。
+     */
+    void detachPalaceCard(@Param("owner") UUID owner, @Param("id") UUID id);
+
+    /**
      * 初始化 NEW 排期；
      * 只有用户明确请求重置时才开启新 generation。
      * 已有训练日志以后仍属于此前的 generation。

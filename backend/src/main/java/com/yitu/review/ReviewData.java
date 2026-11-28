@@ -68,8 +68,10 @@ final class ReviewData {
      */
     record Usage(int graded, int fresh) {}
     /** 时区日内额度与各类可选题数用于前端预览。 */
+    // 随机巩固的可选数排除尚未走到下一步的学习和重学卡。
+    // learned 继续表示所有曾评分卡片，供空状态区分已有知识与空库。
     record Plan(int dailyLimit, int newLimit, int graded, int fresh, int remaining, int remainingNew,
-            int due, int learned, int newCards) {}
+            int due, int learned, int mixEligible, int newCards) {}
     /** 卡片与排期的快照版本在创建队列时冻结。 */
     /**
      * 选卡时读取所属卡和实时排期。

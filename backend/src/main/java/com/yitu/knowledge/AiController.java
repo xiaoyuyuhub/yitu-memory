@@ -47,7 +47,7 @@ class AiController {
     /** 页面区分模型已配置与手工功能可用。 */
     @GetMapping("/ai/status")
     Api.Result<Availability> status(Principal account, HttpServletRequest request) {
-        return Api.ok(new Availability(jobs.available(owners.require(account))), request);
+        return Api.ok(jobs.availability(owners.require(account)), request);
     }
 
     /** 保存原文后才能明确发起知识加工。 */
@@ -128,8 +128,6 @@ class AiController {
                 ? Target.CARD : Target.DRAFT;
     }
 
-    /** 能力标记不泄露提供商密钥或内部地址。 */
-    record Availability(boolean available) {}
     /** SVG 源码与编辑器当时读取的对象版本一同提交。 */
     record SvgEdit(@Min(1) long version, @NotBlank @Size(max = 1048576) String svg) {}
 }

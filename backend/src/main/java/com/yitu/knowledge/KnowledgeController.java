@@ -92,7 +92,7 @@ class KnowledgeController {
 
     /**
      * 删除属于原文软删除流程，
-     * 已经确认的成品通过归档处理。
+     * 成品有独立的归档和删除入口。
      */
     @DeleteMapping("/notes/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
@@ -107,6 +107,19 @@ class KnowledgeController {
     @PostMapping("/notes/{id}/manual-draft")
     Api.Result<Draft> openDraft(@PathVariable UUID id, Principal account, HttpServletRequest request) {
         return Api.ok(knowledge.openDraft(owners.require(account), id), request);
+    }
+
+    /**
+     * 从成品已删除的原文开一份新稿。
+     * 客户端在网络重试时沿用同一个命令键，
+     * 成功返回的原文 ID 可直接用于恢复新稿。
+     * 用户必须自己审核并确认入库。
+     */
+    @PostMapping("/notes/{id}/rework")
+    @ResponseStatus(HttpStatus.CREATED)
+    Api.Result<Note> rework(@PathVariable UUID id, @RequestHeader("Idempotency-Key") UUID key,
+            Principal account, HttpServletRequest request) {
+        return Api.ok(knowledge.rework(owners.require(account), id, key), request);
     }
 
     /**
@@ -173,6 +186,18 @@ class KnowledgeController {
     Api.Result<Card> updateCard(@PathVariable UUID id, @Valid @RequestBody CardWrite input,
             Principal account, HttpServletRequest request) {
         return Api.ok(knowledge.updateCard(owners.require(account), id, input), request);
+    }
+
+    /**
+     * 删除命令使用详情版本防止覆盖另一窗口的修改。
+     * 输入 ID 只定位当前登录用户的成品。
+     * 事务完成后返回空响应，客户端据此移除所选卡片。
+     * 成品移除也适用于已归档的卡。
+     */
+    @DeleteMapping("/cards/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deleteCard(@PathVariable UUID id, @RequestParam String version, Principal account) {
+        knowledge.deleteCard(owners.require(account), id, version);
     }
 
     /** 转换归档状态时继续保留原问答、资源引用和排期。 */

@@ -180,6 +180,34 @@ class BackupIntegrationTest {
         assertThat(data(get(recovered, "backup/recovery"), 200).toString()).contains(recoveryId);
         JsonNode previous = JSON.readTree(unzip(get(recovered, "backup/recovery/" + recoveryId).body()).get("database/data.json"));
         assertThat(previous.path("note").toString()).contains("用来检查不中断的数据");
+
+        // 原实例删除后再将新备份恢复，卡片不能退回普通归档状态。
+        String cardPath = "cards/" + cardId;
+        var restored = data(get(recovered, cardPath), 200);
+        assertThat(send(recovered, "DELETE", cardPath + "?version=" + restored.path("version").asText(),
+                null, null).statusCode()).isEqualTo(204);
+        byte[] withDeletion = get(recovered, "backup/export").body();
+        var deletion = data(validate(recovered, withDeletion, "application/zip"), 200);
+        data(send(recovered, "POST", "backup/import/" + deletion.path("id").asText() + "/apply", null, null), 200);
+        var afterDeletion = login();
+        assertThat(get(afterDeletion, cardPath).statusCode()).isEqualTo(404);
+        assertThat(data(get(afterDeletion, "cards?archived=true"), 200).path("items").size()).isZero();
+
+        // 模拟升级前的真实形态：V6 清单和没有 deleted_at 属性的成品正文。
+        var legacyRows = (tools.jackson.databind.node.ObjectNode) contents.deepCopy();
+        ((tools.jackson.databind.node.ObjectNode) legacyRows.path("knowledge_card").get(0)).remove("deleted_at");
+        byte[] legacyData = JSON.writeValueAsBytes(legacyRows);
+        var legacyEntries = unzip(archive);
+        var legacyManifest = (tools.jackson.databind.node.ObjectNode) JSON.readTree(legacyEntries.get("manifest.json"));
+        legacyManifest.put("schemaVersion", 6);
+        var legacyChecksum = (tools.jackson.databind.node.ObjectNode) legacyManifest.path("files").path("database/data.json");
+        legacyChecksum.put("bytes", legacyData.length).put("sha256", java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(legacyData)));
+        legacyEntries.put("database/data.json", legacyData);
+        legacyEntries.put("manifest.json", JSON.writeValueAsBytes(legacyManifest));
+        var legacy = data(validate(afterDeletion, zip(legacyEntries), "application/zip"), 200);
+        data(send(afterDeletion, "POST", "backup/import/" + legacy.path("id").asText() + "/apply", null, null), 200);
+        assertThat(get(login(), cardPath).statusCode()).isEqualTo(200);
     }
 
     @Test

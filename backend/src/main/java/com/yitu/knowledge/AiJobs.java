@@ -87,18 +87,15 @@ class AiJobs {
     }
 
     /**
-     * 配置不可用不影响手动流程，
-     * 前端仅展示功能是否就绪。
+     * 先区分服务端未配置，再检查用户开关。
+     * 这条查询不会发送请求验证密钥。
+     * 单条内容授权仍在实际提交时重新检查。
+     * 已打开的页面可能在下一次刷新看到新的用户设置。
      */
-    /**
-     * 部署能力和用户开关是两道独立条件。
-     * 返回值只需要告诉浏览器是否可发起。
-     * 调用方不能从这里得到模型凭据。
-     * 单独每条知识的权限在提交时复查。
-     * 视图可能在使用期间关闭这个全局开关。
-     */
-    boolean available(UUID owner) {
-        return enabled && settings.read(owner).aiEnabled();
+    Availability availability(UUID owner) {
+        if (!enabled) return new Availability(false, AvailabilityReason.SERVER_NOT_CONFIGURED);
+        if (!settings.read(owner).aiEnabled()) return new Availability(false, AvailabilityReason.SETTINGS_DISABLED);
+        return new Availability(true, AvailabilityReason.READY);
     }
 
     /**

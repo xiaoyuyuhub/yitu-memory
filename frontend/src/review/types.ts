@@ -32,6 +32,8 @@ export interface Plan {
   remainingNew: number
   due: number
   learned: number
+  /** 已进入长期复习或当前学习步长已到期，可参与随机巩固。 */
+  mixEligible: number
   newCards: number
 }
 
@@ -134,3 +136,33 @@ export interface WeakCard {
   difficulty: number | null
   dueAt: string
 }
+
+/**
+ * 用真实候选数量解释为什么暂时无法创建批量训练。
+ * 单卡需要服务端进一步确定卡片状态和对应额度。
+ * 这里的结果只负责表单提示，不能代替提交时检查。
+ */
+export function unavailableTraining(today: Plan | undefined, mode: Exclude<Mode, 'SINGLE'>, single: boolean) {
+  if (!today) return ''
+  if (!today.remaining) return '今天的训练次数已经用完。'
+  if (single) return ''
+  if (mode === 'DUE' && !today.due) return '现在没有到期的卡，可以切换训练模式。'
+  if (mode === 'MIX' && !today.mixEligible) return '现在没有可巩固的卡，先学新卡或等到下次复习时间。'
+  if (mode !== 'SMART' || today.due || (today.newCards && today.remainingNew)) return ''
+  if (today.newCards) return '今天的新卡额度已用完。'
+  return today.learned ? '下一次复习还没到，可以切换模式或收集新知识。' : '先收集一条知识并制卡，再开始训练。'
+}
+
+/**
+ * 评分说明供用户按揭晓前的真实回忆选择。
+ * 简短标签同时作为按钮可访问名称使用。
+ * 模式描述只解释服务端真实选卡范围。
+ */
+export const ratingGuidance: Record<Rating, string> = {
+  AGAIN: '没想起来', HARD: '想起来了，但费力', GOOD: '正常想起来', EASY: '很快、很确定',
+}
+export const modeGuidance = {
+  SMART: '先复习到期卡，再按额度学习新卡。',
+  DUE: '只复习已到时间的卡。',
+  MIX: '随机复习已学过的卡，学习中的卡等到时间后再出现。',
+} as const

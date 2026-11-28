@@ -9,6 +9,7 @@ import com.yitu.asset.AssetService;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import com.yitu.settings.SettingsService;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.HashMap;
@@ -39,13 +40,18 @@ class PalaceService {
     private final AssetService assets;
     private final JsonMapper json;
     private final Clock clock;
+    private final SettingsService settings;
 
-    /** 资源和时钟复用已有应用基建，不从用户路径直接读取文件。 */
-    PalaceService(PalaceMapper mapper, AssetService assets, JsonMapper json, Clock clock) {
+    /**
+     * 资源和时钟复用已有应用基建，不从用户路径直接读取文件。
+     * 写操作先取得用户锁，使成品删除与摆件绑定按提交顺序处理。
+     */
+    PalaceService(PalaceMapper mapper, AssetService assets, JsonMapper json, Clock clock, SettingsService settings) {
         this.mapper = mapper;
         this.assets = assets;
         this.json = json;
         this.clock = clock;
+        this.settings = settings;
     }
 
     /**
@@ -73,12 +79,16 @@ class PalaceService {
      */
     @Transactional
     Scene save(UUID owner, Save input) {
+        // 用户锁在场景锁之前取得，避免和解绑动作形成反向等待。
+        settings.lock(owner);
         return save(owner, lockedHead(owner), input);
     }
 
     /** 锁定只改变一个字段，避免多个界面各自发明不同的锁语义。 */
     @Transactional
     Scene lock(UUID owner, UUID id, Lock input) {
+        // 用户锁在场景锁之前取得，避免和解绑动作形成反向等待。
+        settings.lock(owner);
         Head head = lockedHead(owner);
         requireVersion(head, input.expectedRevision());
         /**
@@ -150,6 +160,8 @@ class PalaceService {
      */
     @Transactional
     Scene apply(UUID owner, UUID id) {
+        // 用户锁在场景锁之前取得，避免和解绑动作形成反向等待。
+        settings.lock(owner);
         Head head = lockedHead(owner);
         /**
          * 先锁场景保持全局一致的锁顺序，

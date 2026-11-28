@@ -141,7 +141,9 @@ test('HTTPS 门户完整业务链路与不同账号隔离恢复', async ({ brows
       await expect(page.getByText(answer, { exact: true }).last()).toBeVisible()
       await field(page, '应用实践（选填）').fill(practice)
       await btn(page, '保存实践').click()
+      await expect(btn(page, '记得')).toHaveAccessibleDescription('正常想起来')
       await btn(page, '记得').click()
+      await expect(page.getByRole('status')).toContainText('评分已保存')
       await expect(page.getByRole('heading', { name: '本次训练完成' })).toBeVisible()
       review = (await get(page, src, 'cards/' + card.id + '/reviews'))[0]
       expect(review).toMatchObject({ rating: 3, hintUsed: false, source: 'NATIVE' })

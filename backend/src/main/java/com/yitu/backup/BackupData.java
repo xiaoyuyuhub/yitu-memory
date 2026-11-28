@@ -23,7 +23,10 @@ final class BackupData {
      * 不能跳过版本检查后用当前表尝试解释旧数据。
      */
     static final int FORMAT = 1;
-    static final int SCHEMA = 6;
+    // V6 快照没有删除时间；数据库按缺省的空值恢复这些旧卡片。
+    static final int OLDEST_SCHEMA = 6;
+    // 写出 V7，避免旧应用读取后将已删除成品误当作普通归档。
+    static final int SCHEMA = 7;
     static final String APP = "0.1.0";
 
     /**

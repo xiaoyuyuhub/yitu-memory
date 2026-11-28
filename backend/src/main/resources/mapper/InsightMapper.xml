@@ -50,7 +50,7 @@
         LIMIT 10
     </select>
     <select id="cardExists" resultType="boolean">
-        SELECT EXISTS (SELECT 1 FROM knowledge_card WHERE owner_id = #{owner} AND id = #{card})
+        SELECT EXISTS (SELECT 1 FROM knowledge_card WHERE owner_id = #{owner} AND id = #{card} AND deleted_at IS NULL)
     </select>
     <select id="reviews" resultType="com.yitu.insights.InsightData$CardReview">
         SELECT id, generation, rating, hint_used, recall_text, question_snapshot, answer_snapshot, reviewed_at, next_due_at, source

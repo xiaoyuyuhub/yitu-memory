@@ -163,6 +163,29 @@ class AiQueueIntegrationTest {
         assertThat(CALLS.get("limit-once").get()).isEqualTo(2);
     }
 
+    @Test
+    void distinguishesConfiguredCapabilityAndProviderRejection() throws Exception {
+        Client client = login();
+        assertThat(get(client, "ai/status").path("reason").asText()).isEqualTo("READY");
+        String source = create(client, "provider-denied");
+        String job = start(client, source, UUID.randomUUID(), 202).path("id").asText();
+        var failed = terminal(client, job);
+        assertThat(failed.path("errorCode").asText()).isEqualTo("MODEL_AUTH");
+        assertThat(failed.path("message").asText()).contains("模型服务拒绝授权");
+        assertThat(CALLS.get("provider-denied").get()).isEqualTo(1);
+        var current = get(client, "settings");
+        var changed = (tools.jackson.databind.node.ObjectNode) current.deepCopy();
+        changed.put("aiEnabled", false);
+        data(send(client, "PUT", "settings", changed.toString(), null), 200);
+        try {
+            assertThat(get(client, "ai/status").path("reason").asText()).isEqualTo("SETTINGS_DISABLED");
+        } finally {
+            var disabled = (tools.jackson.databind.node.ObjectNode) get(client, "settings").deepCopy();
+            disabled.put("aiEnabled", true);
+            data(send(client, "PUT", "settings", disabled.toString(), null), 200);
+        }
+    }
+
     private static void reply(HttpExchange exchange) throws IOException {
         try (exchange) {
             JsonNode request = JSON.readTree(exchange.getRequestBody());
@@ -178,6 +201,10 @@ class AiQueueIntegrationTest {
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                 }
+            }
+            if ("provider-denied".equals(mode)) {
+                exchange.sendResponseHeaders(401, -1);
+                return;
             }
             if ("limit-once".equals(mode) && count == 1) {
                 exchange.getResponseHeaders().set("Retry-After", "1");

@@ -231,8 +231,19 @@ class AiWorker {
                     || current instanceof ConnectException
                     || current instanceof org.springframework.ai.retry.TransientAiException;
         }
+        // 应用无法从模型错误正文安全提炼提示，按协议类别返回固定文案。
+        // 限流和临时故障沿用原退避规则，认证、余额不足需要用户处理。
         boolean retryable = status == null ? transientFailure : status == 429 || status >= 500;
         LOG.warn("AI 任务 {} 失败：{}", job.id(), failure.getClass().getSimpleName());
+        // 认证和账户余额问题交给运维处理，避免自动重复发送同一个请求。
+        if (status != null && (status == 401 || status == 403 || status == 402)) {
+            boolean balance = status == 402;
+            jobs.fail(job, balance ? "MODEL_BALANCE" : "MODEL_AUTH",
+                    balance ? "模型账户余额不足，请检查服务商账户后重试"
+                            : "模型服务拒绝授权，请检查服务端密钥和模型权限后重试",
+                    false, null);
+            return;
+        }
         jobs.fail(job, retryable ? "TEMPORARY_FAILURE" : "CALL_FAILED",
                 retryable ? "模型暂时不可用，任务可重试" : "模型处理失败，请检查配置或输入", retryable, delay);
     }

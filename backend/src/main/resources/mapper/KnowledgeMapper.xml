@@ -87,7 +87,7 @@
     <select id="listCards" resultType="com.yitu.knowledge.KnowledgeData$Card">
         SELECT <include refid="cardColumns"/> FROM knowledge_card c
         JOIN card_schedule s ON s.owner_id = c.owner_id AND s.card_id = c.id
-        WHERE c.owner_id = #{owner}
+        WHERE c.owner_id = #{owner} AND c.deleted_at IS NULL
         <if test="archived != null">AND c.archived = #{archived}</if>
         <if test="type != null">AND c.memory_type = #{type}</if>
         <if test="q != ''">AND position(lower(#{q}) in lower(c.title || ' ' || c.category || ' ' || c.original)) &gt; 0</if>
@@ -97,10 +97,10 @@
     <select id="card" resultType="com.yitu.knowledge.KnowledgeData$Card">
         SELECT <include refid="cardColumns"/> FROM knowledge_card c
         JOIN card_schedule s ON s.owner_id = c.owner_id AND s.card_id = c.id
-        WHERE c.owner_id = #{owner} AND c.id = #{id}
+        WHERE c.owner_id = #{owner} AND c.id = #{id} AND c.deleted_at IS NULL
     </select>
     <select id="cardForNote" resultType="java.util.UUID">
-        SELECT id FROM knowledge_card WHERE owner_id = #{owner} AND source_note_id = #{note}
+        SELECT id FROM knowledge_card WHERE owner_id = #{owner} AND source_note_id = #{note} AND deleted_at IS NULL
     </select>
     <insert id="createCard">
         INSERT INTO knowledge_card (id, owner_id, source_note_id, title, original, category, memory_type, question,
@@ -125,6 +125,19 @@
     <update id="archiveCard">
         UPDATE knowledge_card SET archived = #{input.archived}, version = version + 1, updated_at = now()
         WHERE owner_id = #{owner} AND id = #{id} AND version = CAST(#{input.version} AS bigint)
+    </update>
+    <update id="deleteCard">
+        UPDATE knowledge_card SET deleted_at = now(), archived = true, version = version + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id = #{id} AND deleted_at IS NULL
+    </update>
+    <update id="detachPalaceCard">
+        WITH detached AS (
+            UPDATE palace_object SET knowledge_card_id = NULL, updated_at = now()
+            WHERE owner_id = #{owner} AND knowledge_card_id = #{id}
+            RETURNING scene_id
+        )
+        UPDATE palace_scene SET revision = revision + 1, updated_at = now()
+        WHERE owner_id = #{owner} AND id IN (SELECT scene_id FROM detached)
     </update>
     <insert id="initializeSchedule">
         INSERT INTO card_schedule (card_id, owner_id, algorithm, library_version, policy_version,

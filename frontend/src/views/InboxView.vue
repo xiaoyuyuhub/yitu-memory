@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { RouterLink, onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, commandKey } from '../api/business'
 import AiPanel from '../ai/AiPanel.vue'
@@ -34,6 +34,8 @@ const form = ref<NoteInput>(blankNote())
 const draft = ref<Draft>()
 const content = ref<Content>()
 const uploading = ref(false)
+// 新建或重新制卡时将阅读起点交给稿件标题，刷新保留浏览器默认位置。
+const draftHeading = ref<HTMLElement>()
 /**
  * 创建原文和确认稿件是两个独立命令。
  * 前者随新建表单的生命周期推进。
@@ -166,11 +168,13 @@ async function load(page = 1) {
  */
 async function open(id: string) {
   const detail = await api<NoteDetail>(`notes/${id}`)
+  // 原文和新副本使用同一加载动作，草稿版本随这次响应同步更新。
   active.value = detail
   const { title, original, category, requestedType, allowAi } = detail.note
   form.value = { title, original, category, requestedType, allowAi }
   savedNote.value = JSON.stringify(form.value)
-  setDraft(detail.cardId ? undefined : detail.draft ?? undefined)
+  // 成品删除后卡片引用为空，已入库原文仍按其自身状态只读。
+  setDraft(detail.note.status === 'CONVERTED' ? undefined : detail.draft ?? undefined)
 }
 
 /**
@@ -229,7 +233,48 @@ async function startDraft() {
   const id = active.value.note.id
   await api<Draft>(`notes/${id}/manual-draft`, 'POST')
   await open(id)
+  await focusDraft()
   await load(list.value.page)
+}
+
+/**
+ * 每条原文的重新加工动作独立持有命令键。
+ * 请求响应丢失时，重按按钮可恢复同一个副本。
+ * 确认创建后才切换页面，旧记录仍可从收集箱查看。
+ * 新稿需要用户填写并确认，不会自动入库或调用 AI。
+ */
+let reworkCommand: { source: string; key: string } | undefined
+async function rework() {
+  /**
+   * 只使用当前原文 ID，服务端判断关联是否已经删除。
+   * 复制命令的键独立于普通保存和新稿确认。
+   * 请求成功但详情读取失败时仍保留键，以便下一次打开原副本。
+   * 完整载入后切换深链接，刷新便恢复在新稿。
+   * 列表刷新在最后，读列表失败时也能继续编辑已取得的草稿。
+   */
+  const source = active.value?.note.id
+  if (!source) return
+  if (reworkCommand?.source !== source) reworkCommand = { source, key: commandKey() }
+  // 这里只收到原文编号，新的草稿内容仍通过正式详情入口装配。
+  const copy = await api<Note>(`notes/${source}/rework`, 'POST', undefined, reworkCommand.key)
+  await open(copy.id)
+  await router.replace({ name: 'inbox', query: { note: copy.id } })
+  await focusDraft()
+  reworkCommand = undefined
+  message.value = '已带入原文。请填写训练问题和参考答案，再确认入库。'
+  await load()
+}
+
+/**
+ * 新工作入口明确移动到需要填写的区域。
+ * 新稿视图由异步回包创建，必须等待下一次渲染后才能定位。
+ * 聚焦标题后读屏能先读到任务名称，键盘再进入编辑字段。
+ * 滚动保留顶部导航空间，手机仍能看到标题。
+ */
+async function focusDraft() {
+  await nextTick()
+  draftHeading.value?.focus({ preventScroll: true })
+  draftHeading.value?.scrollIntoView({ block: 'start' })
 }
 
 /**
@@ -324,6 +369,18 @@ function refreshActive() {
 <template>
   <section class="business-view">
     <header class="view-heading"><div><h1>收集与 AI 加工</h1><p class="view-description">先保存原文，再把知识整理成可反复练习的卡片。</p></div><button :disabled="pending || uploading" @click="newNote">新建笔记</button></header>
+    <!--
+      只保留三个实际可操作的阶段，读序与页面主要动作一致。
+      未存原文和已保存的待加工原文都属于第一步。
+      被删除的成品仍有已入库的历史状态，
+      原文中的重新加工入口才会打开新流程。
+      选中态只根据持久状态和已加载草稿推断。
+    -->
+    <ol class="learning-steps" aria-label="制卡步骤">
+      <li :aria-current="!draft && active?.note.status !== 'CONVERTED' ? 'step' : undefined">保存原文</li>
+      <li :aria-current="draft ? 'step' : undefined">填写问答</li>
+      <li :aria-current="active?.note.status === 'CONVERTED' ? 'step' : undefined">确认入库</li>
+    </ol>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <!--
@@ -373,6 +430,16 @@ function refreshActive() {
             已确认入库。<RouterLink :to="{ name: 'library', query: { card: active.cardId } }">打开知识卡</RouterLink>
           </p>
           <!--
+            已入库且无可见成品时保留原文，告知为何没有详情链接。
+            重新加工作用在新副本，不从这里解锁原始记录。
+            新问答由用户编写，旧成品的附件和排期不进入新稿。
+            写入期间停用入口，以免同一界面反复触发。
+          -->
+          <div v-else-if="active?.note.status === 'CONVERTED'" class="next-step">
+            <p>原文已保留，关联的知识卡已删除。</p>
+            <button class="primary" type="button" :disabled="pending" @click="run(rework)">用这条原文重新加工</button>
+          </div>
+          <!--
             原文保存的主要按钮不触发 AI。
             复选框表达以后是否可以主动发送。
             未入库状态才支持软删除和继续加工。
@@ -380,7 +447,7 @@ function refreshActive() {
             这样用户能沿清楚的状态完成整理。
           -->
           <form class="editor" @submit.prevent="run(saveNote)">
-            <fieldset :disabled="pending || Boolean(active?.cardId) || uploading">
+            <fieldset :disabled="pending || active?.note.status === 'CONVERTED' || uploading">
               <label>知识标题<input v-model="form.title" required maxlength="200" /></label>
               <label>原始内容<textarea v-model="form.original" required maxlength="20000" rows="6" /></label>
               <label>原文分类<input v-model="form.category" maxlength="200" /></label>
@@ -403,11 +470,18 @@ function refreshActive() {
             </fieldset>
           </form>
           <!-- 已入库内容由卡库负责，原文区只显示可执行的待加工动作。 -->
-          <AiPanel v-if="active && !active.cardId" target="NOTE" :id="active.note.id" :version="active.note.version"
+          <AiPanel v-if="active && active.note.status !== 'CONVERTED'" target="NOTE" :id="active.note.id" :version="active.note.version"
             :allowed="active.note.allowAi" :dirty="Boolean(noteDirty || draftDirty || pending)" @open-result="refreshActive" />
         </section>
         <section v-if="content && draft" class="panel">
-          <h2>人工加工草稿</h2>
+          <h2 ref="draftHeading" class="draft-heading" tabindex="-1">人工加工草稿</h2>
+          <!--
+            问题会在训练时先显示，帮助初学者写出可独立回忆的题目。
+            参考答案和联想都属于揭晓后的内容。
+            审核问题与答案后仍需自己点确认，
+            草稿保存本身不会消耗学习额度。
+          -->
+          <p class="view-description">把知识写成一道可以独立回答的问题。训练时先看到问题，点击揭晓后才显示参考答案。</p>
           <!--
             保存草稿与确认是两个不同动作。
             确认要求实际保存，暂存表单不能绕过审核。

@@ -17,10 +17,15 @@
             GREATEST(#{newCap} - #{usage.fresh}, 0) AS remaining_new,
             (COUNT(*) FILTER (WHERE s.state != 'NEW' AND s.due_at &lt;= #{now}))::int AS due,
             (COUNT(*) FILTER (WHERE s.state != 'NEW'))::int AS learned,
+            (COUNT(*) FILTER (WHERE <include refid="mixEligible"/>))::int AS mix_eligible,
             (COUNT(*) FILTER (WHERE s.state = 'NEW'))::int AS new_cards
         FROM knowledge_card c JOIN card_schedule s ON s.card_id = c.id
         WHERE c.owner_id = #{owner} AND NOT c.archived
     </select>
+    <!-- 已进入长期间隔的卡可主动巩固，分钟级学习和重学则等当前步长到期。 -->
+    <sql id="mixEligible">
+        s.state = 'REVIEW' OR (s.state IN ('LEARNING','RELEARNING') AND s.due_at &lt;= #{now})
+    </sql>
     <select id="candidates" resultType="com.yitu.review.ReviewData$Candidate">
         SELECT c.id, c.version AS card_version, s.version AS schedule_version, s.generation, s.state = 'NEW' AS fresh
         FROM knowledge_card c JOIN card_schedule s ON s.card_id = c.id
@@ -28,7 +33,7 @@
         <choose>
             <when test="mode.name() == 'SINGLE'">AND c.id = #{card}</when>
             <when test="fresh">AND s.state = 'NEW'</when>
-            <when test="mode.name() == 'MIX'">AND s.state != 'NEW'</when>
+            <when test="mode.name() == 'MIX'">AND (<include refid="mixEligible"/>)</when>
             <otherwise>AND s.state != 'NEW' AND s.due_at &lt;= #{now}</otherwise>
         </choose>
         ORDER BY
@@ -36,6 +41,8 @@
             <when test="mode.name() == 'MIX'">random(), c.id</when>
             <!-- FSRS R 随完整经过天数 / stability 单调递减。同分时以到期时间排序。 -->
             <when test="!fresh and mode.name() == 'SMART'">
+                CASE WHEN s.state IN ('LEARNING','RELEARNING') THEN 0 ELSE 1 END,
+                CASE WHEN s.state IN ('LEARNING','RELEARNING') THEN s.due_at END,
                 GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (CAST(#{now} AS timestamptz) - s.last_review_at)) / 86400))
                 / NULLIF(s.stability, 0) DESC NULLS LAST, s.due_at, c.id
             </when>
@@ -65,8 +72,11 @@
                 #{row.cardVersion}, #{row.scheduleVersion}, #{row.generation})
         </foreach>
     </insert>
+    <!-- 延后只调整队列。已看答案的题再次出现时仍按已揭晓处理。 -->
     <select id="current" resultType="com.yitu.review.ReviewData$Item">
-        SELECT i.id, i.card_id, i.ordinal, i.state, i.card_version, i.schedule_version, i.generation,
+        SELECT i.id, i.card_id, i.ordinal,
+            CASE WHEN i.state = 'DEFERRED' AND i.revealed_at IS NOT NULL THEN 'REVEALED' ELSE i.state END AS state,
+            i.card_version, i.schedule_version, i.generation,
             i.hint_used, i.recall_text, i.skip_count, CAST(i.version AS text) AS item_version, c.title, c.question, c.category,
             c.memory_type, c.answer, c.mnemonic, c.practice_scene, c.visual_asset_id, c.archived,
             c.version AS latest_card_version, s.version AS latest_schedule_version, COALESCE(p.content, '') AS practice

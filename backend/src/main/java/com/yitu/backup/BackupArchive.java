@@ -252,14 +252,15 @@ class BackupArchive {
      */
     private void verifyManifest(Manifest manifest, Map<String, ZipEntry> index, long metadataSize) {
         /**
-         * 文件格式和架构版本要求精确匹配，
-         * 避免字段缺省导致恢复值发生误读。
+         * ZIP 格式保持一致，数据库快照兼容 V6 和 V7。
+         * V6 中缺省的删除时间在恢复时由 PostgreSQL 填为空值。
          * 格式版本描述 ZIP 契约，
          * 架构版本描述数据库快照的形态。
          * 导出环境的应用版本用于诊断，
          * 不作为账号、时区或凭据的来源。
          */
-        if (manifest == null || manifest.formatVersion() != FORMAT || manifest.schemaVersion() != SCHEMA
+        if (manifest == null || manifest.formatVersion() != FORMAT || manifest.schemaVersion() < OLDEST_SCHEMA
+                || manifest.schemaVersion() > SCHEMA
                 || manifest.exportedAt() == null || manifest.appVersion() == null || manifest.records() == null
                 || manifest.files() == null || !manifest.files().containsKey(DATA)
                 || manifest.resourceCount() < 0 || manifest.resourceCount() != manifest.files().size() - 1
