@@ -9,3 +9,9 @@ playwright-report/
 var/
 
 /output/playwright/
+/deploy/**/*.tar
+/.idea/.gitignore
+/.idea/misc.xml
+/.idea/modules.xml
+/.idea/vcs.xml
+/.idea/yitu-memory.iml

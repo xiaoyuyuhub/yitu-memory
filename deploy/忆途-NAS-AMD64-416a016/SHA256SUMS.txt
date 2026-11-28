@@ -1,0 +1,4 @@
+9673d5a753fb2eb5bdcc4d0b992e90d5c11e71f7847b9accb74c21781b455c53  yitu-images-linux-amd64.tar
+e360099bb00543290981165ac3229e9e5718240356770b6ecc8d4d7263a4b1a0  单镜像导入备用/app-linux-amd64.tar
+b53beb95140603fc3b019b12da19fe762a07cdd8bb45c2ce4ffd93498006d7fe  单镜像导入备用/postgres-linux-amd64.tar
+a1b97a4c15fb108d91b8340640f82c8244ffa18fd9707fb54db86f3511f40aa8  单镜像导入备用/web-linux-amd64.tar

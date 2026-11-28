@@ -1,0 +1,92 @@
+# 忆途 NAS 部署单文件。导入同目录的 TAR 后，把本文件完整粘贴到 NAS Docker 的 Compose 编辑器。
+# 本文件内含本次部署的密码，请作为私有配置保存。
+
+# ── 常用配置 ──────────────────────────────────────────────────────
+# 登录网页的账号和一次性生成的初始密码。空数据卷首次启动使用这两个值。
+x-yitu-login-user: &login_user 'xuyu'
+x-yitu-login-password: &login_password 'xuyu865750866!'
+# PostgreSQL 密码。下方数据库和后端共用这个值，已有库请沿用初始化时的密码。
+x-yitu-database-password: &database_password 'xuYU950407!'
+
+# 先用 NAS 内网 IP 通过 HTTP 访问时用 'false'。浏览器经 HTTPS 门户访问时改成 'true'。
+x-yitu-public-https: &public_https 'false'
+# 保留前导 /，末尾不加 /。改前缀时，统一门户的两条 location 也要改。
+x-yitu-base-path: &base_path '/yitu'
+
+# none 关闭 AI。使用 DeepSeek 时改成 'deepseek'，然后填写自己的真实 API Key。
+x-yitu-ai-provider: &ai_provider 'deepseek'
+x-yitu-deepseek-api-key: &deepseek_api_key '填写自己的key'
+# 直接使用 DeepSeek 官方接口时保留这两项。
+x-yitu-deepseek-base-url: &deepseek_base_url 'https://api.deepseek.com'
+x-yitu-deepseek-model: &deepseek_model 'deepseek-flash'
+
+services:
+  db:
+    # 内网 PostgreSQL，仅供后端使用，不在 NAS 上发布数据库端口。
+    image: yitu-memory/postgres:17.10-alpine-amd64-416a016
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: 'yitu'
+      POSTGRES_USER: 'yitu'
+      POSTGRES_PASSWORD: *database_password
+    volumes:
+      - /volume3/docker/yitu-memory/database:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'yitu', '-d', 'yitu']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  app:
+    # 数据库就绪后启动后端，首次启动由 Flyway 创建业务表。
+    image: yitu-memory/app:nas-amd64-416a016
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      YITU_BASE_PATH: *base_path
+      YITU_PUBLIC_HTTPS: *public_https
+      YITU_DB_URL: 'jdbc:postgresql://db:5432/yitu'
+      YITU_DB_USER: 'yitu'
+      YITU_DB_PASSWORD: *database_password
+      YITU_INITIAL_USERNAME: *login_user
+      YITU_INITIAL_PASSWORD: *login_password
+      YITU_AI_CHAT_PROVIDER: *ai_provider
+      DEEPSEEK_API_KEY: *deepseek_api_key
+      DEEPSEEK_BASE_URL: *deepseek_base_url
+      DEEPSEEK_MODEL: *deepseek_model
+      YITU_DATA_DIR: '/data/yitu'
+      YITU_BACKUP_DIR: '/data/backups'
+    volumes:
+      - /volume3/docker/yitu-memory/media:/data/yitu
+      - /volume3/docker/yitu-memory/backups:/data/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [data, web]
+
+  web:
+    # 最外层入口。镜像包含 Nginx 和前端产物。
+    image: yitu-memory/web:nas-amd64-416a016
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      YITU_BASE_PATH: *base_path
+      YITU_PUBLIC_HTTPS: *public_https
+      # 默认允许上传 128 MiB。经外层门户恢复备份时，门户也要允许同样大小。
+      YITU_MAX_REQUEST_BODY: '128m'
+    ports:
+      # 左侧 8088 是 NAS 端口，若被占用只改左侧。
+      # 默认提供局域网直连；只由同机 Nginx 访问时可写 '127.0.0.1:8088:8080'。
+      - '24982:8080'
+    depends_on: [app]
+    networks: [web]
+
+networks:
+  data:
+    internal: true
+  web:
