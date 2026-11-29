@@ -334,3 +334,45 @@ test('卡库选中态、手机确认框与知识卡删除', async ({ browser }, 
     await frame.close()
   }
 })
+
+test('长答案审核和 AI 进度重连保留草稿', async ({ browser }) => {
+  const frame = await context(browser, { viewport: { width: 390, height: 844 } })
+  try {
+    const page = await frame.newPage()
+    await page.route('**/api/v1/ai/status', route =>
+      route.fulfill({ json: { data: { available: true, reason: 'READY' } } }))
+    let polls = 0
+    let submitted = false
+    const job = { id: 'long-card-job', kind: 'ANALYZE', status: 'RUNNING', attempt: 1, message: null }
+    await page.route(url => url.pathname.endsWith('/api/v1/ai-jobs'), route => {
+      if (!submitted) return route.fulfill({ json: { data: [] } })
+      polls++
+      if (polls === 2) return route.fulfill({ status: 503 })
+      return route.fulfill({ json: { data: [{ ...job, status: polls >= 3 ? 'SUCCEEDED' : 'RUNNING' }] } })
+    })
+    await page.route('**/api/v1/notes/*/analysis-jobs', route => {
+      submitted = true
+      return route.fulfill({ status: 202, json: { data: job } })
+    })
+    await signIn(page, 'inbox')
+    await field(page, '知识标题').fill('长答案审核')
+    await field(page, '原始内容').fill(Array.from({ length: 14 }, (_, i) => `${i + 1}. 内容${i + 1}`).join('\n'))
+    await btn(page, '仅保存原文').click()
+    await btn(page, '开始人工加工').click()
+    await field(page, '训练问题').fill('如何复述十四条？')
+    const answer = Array.from({ length: 14 }, (_, i) => `${i + 1}. 【线索${i + 1}】正文${i + 1}`).join('\n')
+    await field(page, '参考答案').fill(answer)
+    await expect(field(page, '参考答案')).toHaveAttribute('rows', '14')
+    await btn(page, '保存草稿').click()
+    const noteAi = page.getByRole('region', { name: 'DeepSeek 加工' })
+    await noteAi.getByRole('button', { name: '提交 AI 加工' }).click()
+    await expect(noteAi.getByText('暂时无法读取进度，正在重连。')).toBeVisible()
+    await noteAi.getByRole('button', { name: '载入结果' }).click()
+    await expect(noteAi.getByText('暂时无法读取进度，正在重连。')).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: '人工加工草稿' })).toBeFocused()
+    await expect(field(page, '参考答案')).toHaveValue(answer)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  } finally {
+    await frame.close()
+  }
+})

@@ -357,10 +357,12 @@ onMounted(() => run(async () => {
  * 生成成功仍需人工确认才能发布。
  * 当前稿件版本也随详情响应重新读取。
  */
-function refreshActive() {
+function refreshActive(focus = false) {
   const id = active.value?.note.id
   if (id) return run(async () => {
     await open(id)
+    // 文字稿就绪后滚动到审核起点，图片更新则保留当前位置。
+    if (focus) await focusDraft()
     await load(list.value.page)
   })
 }
@@ -471,7 +473,7 @@ function refreshActive() {
           </form>
           <!-- 已入库内容由卡库负责，原文区只显示可执行的待加工动作。 -->
           <AiPanel v-if="active && active.note.status !== 'CONVERTED'" target="NOTE" :id="active.note.id" :version="active.note.version"
-            :allowed="active.note.allowAi" :dirty="Boolean(noteDirty || draftDirty || pending)" @open-result="refreshActive" />
+            :allowed="active.note.allowAi" :dirty="Boolean(noteDirty || draftDirty || pending)" @open-result="refreshActive(true)" />
         </section>
         <section v-if="content && draft" class="panel">
           <h2 ref="draftHeading" class="draft-heading" tabindex="-1">人工加工草稿</h2>

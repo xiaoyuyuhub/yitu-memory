@@ -95,7 +95,13 @@ async function upload(event: Event) {
     </select>
   </label>
   <label>训练问题<textarea v-model="value.question" :required="props.requiredText" maxlength="2000" rows="2" /></label>
-  <label>参考答案<textarea v-model="value.answer" :required="props.requiredText" maxlength="10000" rows="3" /></label>
+  <!--
+    多条答案按实际行数展开，最多显示十四行，超限继续使用原有滚动和拉伸。
+    短卡保持较紧凑的默认高度，长稿可以直接对照多个条目。
+    行数只是编辑区布局，不影响答案的换行或最大长度。
+  -->
+  <label>参考答案<textarea v-model="value.answer" :required="props.requiredText" maxlength="10000"
+    :rows="Math.min(14, Math.max(3, value.answer.split('\n').length))" /></label>
   <label>记忆联想<textarea v-model="value.mnemonic" maxlength="4000" rows="2" /></label>
   <label>应用情景<textarea v-model="value.practiceScene" maxlength="4000" rows="2" /></label>
   <!--

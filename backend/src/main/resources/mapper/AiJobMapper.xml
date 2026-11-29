@@ -70,7 +70,7 @@
              request_key,target_version,input_snapshot,input_hash,prompt_version,requested_model)
         VALUES (#{id},#{owner},#{source.noteId,jdbcType=OTHER},#{source.draftId,jdbcType=OTHER},
              #{source.cardId,jdbcType=OTHER},#{parent,jdbcType=OTHER},#{kind},'QUEUED','WAITING',
-             #{key},#{source.version},CAST(#{snapshot} AS jsonb),#{hash},'v1',#{model})
+             #{key},#{source.version},CAST(#{snapshot} AS jsonb),#{hash},'v2',#{model})
     </insert>
     <update id="recover">
         UPDATE ai_job SET status=CASE WHEN attempt_in_cycle &gt;= #{max} THEN 'FAILED' ELSE 'QUEUED' END,
@@ -80,7 +80,7 @@
         WHERE status='RUNNING' AND lease_until &lt;= now()
     </update>
     <select id="claim" resultType="com.yitu.knowledge.AiData$Job" affectData="true" flushCache="true">
-        UPDATE ai_job SET status='RUNNING',phase='CALLING',lease_token=#{lease},
+        UPDATE ai_job SET status='RUNNING',phase='CALLING',prompt_version='v2',lease_token=#{lease},
             lease_until=now() + #{seconds} * interval '1 second',attempt=attempt+1,
             attempt_in_cycle=attempt_in_cycle+1,updated_at=now(),error_code=NULL,safe_error=NULL
         WHERE id=(SELECT id FROM ai_job WHERE status='QUEUED' AND next_attempt_at &lt;= now()

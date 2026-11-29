@@ -51,6 +51,8 @@ const { pending, error, message, run } = useAction()
  * 显示一小组近期任务足以找回当前工作。
  */
 const jobs = ref<Job[]>([])
+// 轮询失败属于进度状态，可以恢复清除，避免覆盖手动命令报错。
+const progressError = ref(false)
 // 查询尚未结束时保留独立状态，避免把加载中误显示成配置故障。
 type AvailabilityReason = 'READY' | 'SETTINGS_DISABLED' | 'SERVER_NOT_CONFIGURED'
 const capability = ref<AvailabilityReason>()
@@ -143,8 +145,9 @@ function schedule(ticket = generation) {
   timer = setTimeout(async () => {
     try {
       await update(ticket)
+      if (ticket === generation) progressError.value = false
     } catch {
-      if (ticket === generation) error.value = '暂时无法读取进度，正在重连。'
+      if (ticket === generation) progressError.value = true
     } finally {
       if (ticket === generation) schedule(ticket)
     }
@@ -165,6 +168,8 @@ watch(() => `${props.target}:${props.id}`, async () => {
   const ticket = ++generation
   if (timer) clearTimeout(timer)
   jobs.value = []
+  // 换到另一条知识时，不沿用前一条的重连提示。
+  progressError.value = false
   capability.value = undefined
   error.value = ''
   message.value = ''
@@ -305,6 +310,8 @@ async function saveSource() {
       <!-- 这里表示可发起任务，任务列表另行报告模型是否成功返回。 -->
       <span v-if="available && allowed" class="ai-tag">可以提交</span>
     </header>
+    <!-- 临时轮询失败时保留任务列表，并在下一次成功读取后自动清除提示。 -->
+    <p v-if="progressError" class="muted" role="status">暂时无法读取进度，正在重连。</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <div class="action-row">
@@ -316,6 +323,9 @@ async function saveSource() {
       </label>
       <button v-if="visual" :disabled="pending || dirty" @click="run(editSource)">查看或编辑 SVG 源码</button>
     </div>
+    <!-- 原文有多个条目时，页面说明成品数量和联想图各自的作用。 -->
+    <p v-if="!visual" class="view-description">长原文也整理成一张卡。可用 1.、2. 等给独立条目编号，便于逐条核对。</p>
+    <p v-else class="view-description">编号问答会生成按原顺序排列的记忆路线图。</p>
     <p v-if="dirty" class="muted">请先保存或撤销编辑，再处理图文结果。</p>
     <!--
       同一列表能显示文字整理和联想图结果。

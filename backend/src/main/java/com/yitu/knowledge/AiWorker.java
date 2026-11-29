@@ -6,6 +6,7 @@ import com.yitu.common.web.RestoreGate;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.net.http.HttpTimeoutException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
@@ -64,8 +65,8 @@ class AiWorker {
 
     /** 使用官方适配器与本地版本化 System Prompt。 */
     AiWorker(AiJobs jobs, RestoreGate maintenance, ChatClient.Builder client, JsonMapper json,
-            @Value("classpath:prompts/knowledge-v1.txt") Resource analyze,
-            @Value("classpath:prompts/svg-v1.txt") Resource svg) throws IOException {
+            @Value("classpath:prompts/knowledge-v2.txt") Resource analyze,
+            @Value("classpath:prompts/svg-v2.txt") Resource svg) throws IOException {
         this.jobs = jobs;
         this.maintenance = maintenance;
         this.client = client.build();
@@ -126,14 +127,17 @@ class AiWorker {
                 jobs.fail(job, "SOURCE_CHANGED", "内容或授权已变化，任务已停止", false, null);
                 return;
             }
+            // 两类结果都使用已冻结的输入，重试不因浏览器切换视图改变材料。
+            // 解析持久快照而不是再次取表单；普通文本只作为输入数据使用。
+            Input source = json.readValue(job.snapshot(), Input.class);
             if (job.kind() == Kind.ANALYZE) {
-                Result<Suggestion> result = request(job, analyzePrompt, Suggestion.class);
-                jobs.suggestion(job, validate(result));
+                analyze(job, source);
             } else {
-                Result<Drawing> result = request(job, svgPrompt, Drawing.class);
-                text(result.value().svg(), 1024 * 1024, true);
-                jobs.drawing(job, result);
+                draw(job, source);
             }
+        } catch (AccessDeniedException error) {
+            // 图片上传和联想图共用媒体卷，向用户区分本地写入权限和模型授权。
+            jobs.fail(job, "MEDIA_PERMISSION", "联想图保存失败，请检查媒体目录的读写权限", false, null);
         } catch (ResponseStatusException error) {
             jobs.fail(job, "INVALID_SOURCE_OR_RESULT", "内容已变化或模型结果无效，请检查后重新发起", false, null);
         } catch (tools.jackson.core.JacksonException | InvalidOutput error) {
@@ -141,6 +145,57 @@ class AiWorker {
         } catch (Exception error) {
             retryOrFail(job, error);
         }
+    }
+
+    /**
+     * 同一份编号素材始终生成一张卡。
+     * 缺项时终止写回，已有草稿不会被较短的结果覆盖。
+     * 无明确连续编号时依赖提示词按主题整理，并由用户审核。
+     */
+    private void analyze(Job job, Input source) {
+        /**
+         * 编号计数来自服务端，与作为不可信素材发送给模型的正文分开。
+         * 多轮重试仍从同一版本提取预期，避免靠模型自己声明覆盖率。
+         * 完整性检查发生在写回事务之前。
+         * 非空但不完整的答复作为可重试业务失败，避免反复自动调用。
+         */
+        int expected = NumberedKnowledge.items(source.original()).size();
+        // 一次处理只生成一个建议对象，不为每个编号创建额外任务。
+        // 编号总量放在系统提示中，避免标题影响模型对覆盖范围的判断。
+        // 这项检查只约束确认过的数字编号与结构，不当作事实正确性的保证。
+        String prompt = expected == 0 ? analyzePrompt
+                : analyzePrompt + "\n已识别 " + expected + " 个一级编号；答案也必须保留这 " + expected + " 个编号。";
+        Result<Suggestion> result = validate(request(job, prompt, Suggestion.class));
+        /**
+         * 模型以正常结束返回也可能主动概括，因此消息结束原因不代表覆盖成功。
+         * 对编号结果再检查连续性及解释是否存在。
+         * 不完整的结果不请求后续图片，也不推进草稿版本。
+         */
+        if (expected > 0 && !NumberedKnowledge.complete(expected, NumberedKnowledge.items(result.value().answer()))) {
+            jobs.fail(job, "INCOMPLETE_COVERAGE", "原文有 " + expected + " 条，生成结果未逐条覆盖。原文和已有草稿已保留，可重试或手动整理。",
+                    false, null);
+            return;
+        }
+        jobs.suggestion(job, result);
+    }
+
+    /**
+     * 编号明确的答案用本地布局生成稳定的记忆路标，原顺序不会被模型重新归纳。
+     * 普通问答继续交给模型按概念或场景配图。
+     * 本地生成不消耗模型额度，结果不记录模型或 token 用量。
+     * 两种方式共享 SVG 校验、版本和素材写入规则。
+     */
+    private void draw(Job job, Input source) throws IOException {
+        // 回忆线索取审核过的答案而非旧原文，手工修订和顺序会反映到图上。
+        var items = NumberedKnowledge.items(source.answer());
+        // 只有确切看到编号结构才使用固定布局，旧稿和非编号材料仍可配场景图。
+        Result<Drawing> result = items.isEmpty()
+                ? request(job, svgPrompt, Drawing.class)
+                : new Result<>(new Drawing(NumberedKnowledge.draw(source.title(), items)), null, null, null);
+        // 两种产物都沿用同一大小边界，字符内容仍要经资源层清理。
+        // 发布仍核对租约和草稿版本，绘图期间的编辑不会被覆盖。
+        text(result.value().svg(), 1024 * 1024, true);
+        jobs.drawing(job, result);
     }
 
     /**

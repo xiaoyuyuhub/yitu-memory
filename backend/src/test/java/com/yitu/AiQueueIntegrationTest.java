@@ -186,6 +186,45 @@ class AiQueueIntegrationTest {
         }
     }
 
+    @Test
+    void incompleteModelResultKeepsDraftThenRetryPublishesAllFourteenAndLocalSvg() throws Exception {
+        Client client = login();
+        String original = "覆盖率夹具\n" + numberedFixture(14);
+        String source = data(send(client, "POST", "notes", JSON.createObjectNode()
+                .put("title", "多条制卡回归").put("original", original).put("requestedType", "CONCEPT")
+                .put("allowAi", true).toString(), UUID.randomUUID()), 201).path("id").asText();
+        var before = data(send(client, "POST", "notes/" + source + "/manual-draft", null, null), 200);
+        var job = data(send(client, "POST", "notes/" + source + "/analysis-jobs",
+                "{\"autoVisual\":true}", UUID.randomUUID()), 202).path("id").asText();
+        assertThat(terminal(client, job).path("errorCode").asText()).isEqualTo("INCOMPLETE_COVERAGE");
+        var untouched = get(client, "notes/" + source);
+        assertThat(untouched.path("note").path("original").asText()).isEqualTo(original);
+        assertThat(untouched.path("draft")).isEqualTo(before);
+
+        data(send(client, "POST", "ai-jobs/" + job + "/retry", null, null), 200);
+        assertThat(terminal(client, job).path("status").asText()).isEqualTo("SUCCEEDED");
+        var recent = get(client, "ai-jobs?target=NOTE&id=" + source);
+        var svgJob = java.util.stream.StreamSupport.stream(recent.spliterator(), false)
+                .filter(row -> row.path("kind").asText().equals("SVG")).findFirst().orElseThrow();
+        var image = terminal(client, svgJob.path("id").asText());
+        assertThat(image.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(CALLS.get(original).get()).isEqualTo(2);
+        String svg = send(client, "GET", "assets/" + image.path("resultAssetId").asText() + "/content", null, null).body();
+        assertThat(svg).contains("记忆路线", "线索1", "线索14", "13–14 条");
+
+        var draft = get(client, "notes/" + source).path("draft");
+        assertThat(draft.path("answer").asText()).isEqualTo(numberedFixture(14));
+        var card = data(send(client, "POST", "drafts/" + draft.path("id").asText() + "/confirm",
+                JSON.createObjectNode().put("version", draft.path("version").asText()).toString(), UUID.randomUUID()), 200);
+        assertThat(card.path("answer")).isEqualTo(draft.path("answer"));
+        assertThat(card.path("visualAssetId").asText()).isEqualTo(image.path("resultAssetId").asText());
+    }
+
+    private static String numberedFixture(int count) {
+        return java.util.stream.IntStream.rangeClosed(1, count).mapToObj(n -> n + ". 【线索" + n + "】保留规则。")
+                .collect(java.util.stream.Collectors.joining("\n"));
+    }
+
     private static void reply(HttpExchange exchange) throws IOException {
         try (exchange) {
             JsonNode request = JSON.readTree(exchange.getRequestBody());
@@ -215,6 +254,10 @@ class AiQueueIntegrationTest {
                     {"title":"测试模型草稿","category":"实验","memoryType":"CONCEPT","question":"模拟问题",
                     "answer":"模拟答案","mnemonic":"示意","practiceScene":"实践","visualScene":"场景","visualPrompt":"线条"}
                     """;
+            if (mode.startsWith("覆盖率夹具")) {
+                content = ((tools.jackson.databind.node.ObjectNode) JSON.readTree(content))
+                        .put("answer", numberedFixture(count == 1 ? 13 : 14)).toString();
+            }
             if ("blank-output".equals(mode)) content = "";
             if ("truncated-output".equals(mode)) content = "{";
             String finish = "truncated-output".equals(mode) ? "length" : "stop";
